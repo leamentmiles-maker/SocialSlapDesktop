@@ -1,1431 +1,1048 @@
 #!/usr/bin/env python3
 """
-SocialSlap Desktop v17.4 – Fully Functional Auto-Poster
-Fixes vs 17.3:
-- Bluesky uses TWO service tokens with correct audiences:
-    * getUploadLimits / getJobStatus -> aud=did:web:video.bsky.app + lxm=app.bsky.video.*
-    * uploadVideo                   -> aud=did:web:<pds_host> + lxm=com.atproto.repo.uploadBlob
-- Never requests method-less tokens (BadExpiration fix: method-less tokens max 60s)
-- Quota preflight is best-effort and non-blocking
-- Any video format accepted and transcoded to MP4/H.264/yuv420p
-- Queries: expanded pool, random across categories every launch, refresher waits
-  15 min and uses a RANDOM category (not the persisted topic)
+SocialSlap Desktop v17.4 — portable / credential-free build
+===========================================================
 
-Fixes vs 17.4 (Bluesky "failed to probe video"):
-- Every Bluesky upload now goes through a hardened, probe-safe MP4 pass.
-- Files are validated with a real decode pass before upload.
-- If Bluesky still answers 500 "failed to probe video", the video is
-  re-encoded from scratch and the upload is retried once.
-- Uploads send explicit Content-Length; empty DID sessions are rejected early.
+Nothing personal is compiled into this file. Every secret lives in
+data/config.json, which is created on first run with blank placeholders
+and is safe to keep out of git.
 
-Also included:
-- "Match text to video" grounding, "Use topic" / "Use heading" toggles,
-  "Text on video" toggle for clean reels with no burned overlay.
-- The caption URL is pinned to the clip actually being posted.
-- Heading is derived after the caption and cross-checked against it.
-- Video context (title, description, transcript) is fetched on demand and
-  fed to every prompt, so the AI writes about the actual clip.
+PATHS
+-----
+All paths resolve relative to the folder this script lives in, so a clone
+works from any location:
 
-Added in this revision:
-- Audible ding on every successful post, on every platform.
-  play_ding() now chains winsound, system sound players (paplay, pw-play,
-  aplay, afplay), ffplay with a synthesised tone, then the terminal bell,
-  and the Tk bell is rung on the UI thread. Previously it was winsound-only
-  with a terminal-bell fallback, which was silent in a GUI on Linux/macOS.
+    APP_DIR   = folder containing this file
+    DATA_DIR  = APP_DIR / "data"          (override: SOCIALSLAP_DATA_DIR)
+    OUTPUT_DIR= DATA_DIR / "output"       (override: SOCIALSLAP_OUTPUT_DIR)
+    CONFIG    = DATA_DIR / "config.json"
+
+SETUP
+-----
+1. python -m pip install -r requirements.txt
+2. Install FFmpeg and put ffmpeg/ffprobe on PATH
+   (or set FFMPEG_DIR to the folder holding them)
+3. python socialslap.py
+4. Fill in credentials on the Accounts tab and press Save
+5. .gitignore should contain: data/  __pycache__/  *.mp4  *.log  .venv/
+
+REQUIREMENTS.TXT
+----------------
+requests
+Pillow
+yt-dlp            (optional, better video downloads)
+requests-oauthlib (optional, X media upload)
 """
 
 import hashlib
-import html as htmllib
-import json, math, os, random, re, shutil, subprocess, sys
-import textwrap, threading, time, traceback, webbrowser
-from datetime import datetime, timezone, timedelta
+import json
+import os
+import queue
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import urllib.parse
+import webbrowser
+from datetime import date, datetime
 from pathlib import Path
 
-import tkinter as tk
-import tkinter.font as tkfont
-from tkinter import filedialog, messagebox, ttk
+try:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+except Exception:  # pragma: no cover
+    print("Tkinter is required.")
+    raise
 
 try:
     import requests
-except Exception:
-    requests = None
+except Exception:  # pragma: no cover
+    print("requests is required: python -m pip install requests")
+    raise
 
 try:
-    from requests_oauthlib import OAuth1
-    HAS_OAUTH1 = True
-except Exception:
-    HAS_OAUTH1 = False
+    from PIL import Image, ImageDraw, ImageFont, ImageTk
+except Exception:  # pragma: no cover
+    print("Pillow is required: python -m pip install Pillow")
+    raise
 
-try:
-    from PIL import Image, ImageDraw, ImageFont
-    HAS_PIL = True
-except Exception:
-    HAS_PIL = False
 
-try:
-    import winsound
-    HAS_WINSOUND = True
-except Exception:
-    HAS_WINSOUND = False
+# --------------------------------------------------------------------------
+# Portable path setup
+# --------------------------------------------------------------------------
 
 APP_DIR = Path(__file__).resolve().parent
-CFG_FILE = APP_DIR / "config.json"
-ACCOUNTS_FILE = APP_DIR / "saved_accounts.json"
-USED_FILE = APP_DIR / "used_videos.json"
-DAILY_STATE_FILE = APP_DIR / "daily_state.json"
-VIDEO_OUT_DIR = APP_DIR / "output"
-CACHE_DIR = APP_DIR / "cache"
-LIB_DIR = APP_DIR / "library"
-for d in (VIDEO_OUT_DIR, CACHE_DIR, LIB_DIR):
-    d.mkdir(parents=True, exist_ok=True)
+DATA_DIR = Path(os.environ.get("SOCIALSLAP_DATA_DIR") or (APP_DIR / "data")).expanduser().resolve()
+OUTPUT_DIR = Path(os.environ.get("SOCIALSLAP_OUTPUT_DIR") or (DATA_DIR / "output")).expanduser().resolve()
+CONFIG_PATH = DATA_DIR / "config.json"
+ACCOUNTS_PATH = DATA_DIR / "saved_accounts.json"
+USED_VIDEOS_PATH = DATA_DIR / "used_videos.json"
+DAILY_STATE_PATH = DATA_DIR / "daily_state.json"
+LOG_PATH = DATA_DIR / "socialslap.log"
 
-VERSION = "17.4"
-FB_API_VERSION = "v19.0"
-USER_AGENT = f"SocialSlap/{VERSION}"
+FFMPEG_DIR = os.environ.get("FFMPEG_DIR", "").strip()
 
-PLATFORMS = ["Facebook Page", "Bluesky", "Mastodon", "LinkedIn", "X / Twitter",
-             "Threads", "Telegram"]
 
-PLATFORM_CREDS = {
-    "Facebook Page": [("fb_page_id", "Page ID"), ("fb_page_token", "Page Access Token")],
-    "Bluesky": [("bluesky_handle", "Handle / Email"), ("bluesky_app_password", "App Password")],
-    "Mastodon": [("mastodon_instance", "Instance URL"), ("mastodon_token", "Access Token")],
-    "LinkedIn": [("linkedin_person_urn", "Person URN"), ("linkedin_token", "Access Token")],
-    "X / Twitter": [("x_api_key", "API Key"), ("x_api_secret", "API Secret"),
-                    ("x_access_token", "Access Token"), ("x_access_secret", "Access Secret")],
-    "Threads": [("threads_user_id", "Threads User ID"), ("threads_token", "Access Token")],
-    "Telegram": [("telegram_bot_token", "Bot Token"), ("telegram_chat_id", "Chat ID")],
-}
+def _tool(name: str) -> str:
+    """Locate a bundled/absolute tool first, then fall back to PATH."""
+    if FFMPEG_DIR:
+        cand = Path(FFMPEG_DIR) / (name + (".exe" if os.name == "nt" else ""))
+        if cand.exists():
+            return str(cand)
+    return shutil.which(name) or name
 
-ALL_CRED_KEYS = [k for _f in PLATFORM_CREDS.values() for k, _ in _f]
+
+FFMPEG = _tool("ffmpeg")
+FFPROBE = _tool("ffprobe")
+FFPLAY = _tool("ffplay")
+
+APP_NAME = "SocialSlap Desktop"
+APP_VERSION = "17.4"
+BSKY_MAX_SECONDS = 179.0
+TRANSCRIPT_MAX_CHARS = 4000
+
+PLATFORMS = ["facebook", "bluesky", "mastodon", "linkedin", "x", "threads", "telegram"]
 
 PLATFORM_LIMITS = {
-    "Facebook Page": {"chars": 5000, "bytes": 1024 ** 3},
-    "Bluesky":       {"chars": 300,  "bytes": 100 * 1024 * 1024},
-    "Mastodon":      {"chars": 5000, "bytes": 38 * 1024 * 1024},
-    "LinkedIn":      {"chars": 3000, "bytes": 100 * 1024 * 1024},
-    "X / Twitter":   {"chars": 280,  "bytes": 500 * 1024 * 1024},
-    "Threads":       {"chars": 500,  "bytes": 100 * 1024 * 1024},
-    "Telegram":      {"chars": 4000, "bytes": 45 * 1024 * 1024},
+    "facebook": 63206,
+    "bluesky": 300,
+    "mastodon": 500,
+    "linkedin": 3000,
+    "x": 280,
+    "threads": 500,
+    "telegram": 4096,
 }
 
-DAILY_LIMITS_DEFAULT = {
-    "Facebook Page": 25, "Bluesky": 100, "Mastodon": 100,
-    "LinkedIn": 10, "X / Twitter": 50, "Threads": 25, "Telegram": 30,
+SOUND_FILES = {
+    "linux": [
+        "/usr/share/sounds/freedesktop/stereo/complete.oga",
+        "/usr/share/sounds/freedesktop/stereo/bell.oga",
+        "/usr/share/sounds/gnome/default/alerts/glass.ogg",
+        "/usr/share/sounds/sound-icons/glass-water-1.wav",
+    ],
+    "darwin": [
+        "/System/Library/Sounds/Glass.aiff",
+        "/System/Library/Sounds/Blow.aiff",
+        "/System/Library/Sounds/Ping.aiff",
+    ],
 }
 
-TARGET_LENGTHS = ["Auto", "10", "15", "20", "30", "45", "60", "75", "90",
-                  "105", "120", "150", "180", "240", "300"]
-DEFAULT_TARGET = "90"
 
-ORIENTATIONS = ["9:16 Reel (1080x1920)", "9:16 Reel (720x1280)", "1:1 Square (1080x1080)"]
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
 
-VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv",
-              ".m4v", ".ts", ".3gp", ".wmv", ".mpeg", ".mpg")
-
-# Bluesky hard ceiling for the video service (3 minutes); keep one second of headroom.
-BSKY_MAX_SECONDS = 179.0
-
-# How much transcript text is kept as AI context.
-TRANSCRIPT_MAX_CHARS = 1500
-
-# Words that carry no topical meaning when judging caption/tag relevance.
-STOPWORDS = {
-    "the", "and", "for", "with", "from", "this", "that", "you", "your", "his",
-    "her", "its", "our", "their", "are", "was", "were", "have", "has", "had",
-    "will", "would", "can", "could", "should", "about", "into", "over", "under",
-    "then", "than", "them", "they", "there", "here", "what", "when", "where",
-    "which", "while", "just", "like", "make", "made", "very", "much", "more",
-    "most", "some", "any", "all", "out", "off", "own", "too", "also", "been",
-    "being", "does", "did", "doing", "how", "why", "who", "new", "now", "one",
-    "two", "get", "got", "watch", "video", "official", "full", "best", "top",
-    "going", "gonna", "yeah", "okay", "well", "right", "know", "think", "want",
-    "look", "come", "here", "say", "said", "says", "really", "actually",
-}
-
-# Description lines that are housekeeping, not content.
-DESC_NOISE_PREFIXES = (
-    "subscribe", "follow", "buy", "stream", "download", "listen", "pre-order",
-    "preorder", "available now", "out now", "credits", "credit", "shot by",
-    "edited by", "produced by", "directed by", "mixed by", "mastered by",
-    "join", "support", "patreon", "merch", "tour", "tickets", "spotify",
-    "apple music", "instagram", "tiktok", "facebook", "twitter", "website",
-)
-
-# System alert sounds tried in order for the post ding.
-SOUND_FILES = (
-    "/usr/share/sounds/freedesktop/stereo/complete.oga",
-    "/usr/share/sounds/freedesktop/stereo/bell.oga",
-    "/usr/share/sounds/freedesktop/stereo/message.oga",
-    "/usr/share/sounds/gnome/default/alerts/glass.ogg",
-    "/usr/share/sounds/sound-icons/prompt.wav",
-    "/usr/share/sounds/alsa/Front_Center.wav",
-    "/System/Library/Sounds/Glass.aiff",
-    "/System/Library/Sounds/Ping.aiff",
-    "/System/Library/Sounds/Tink.aiff",
-)
-
-# ---- EXPANDED QUERY POOLS (12 categories) --------------------------------
-TRENDING_TOPIC_POOLS = [
-    ["viral shorts compilation", "trending reels 2026", "must watch viral clip",
-     "satisfying video compilation", "unexpected moment caught on camera",
-     "tiktok trend compilation", "fails caught on camera", "amazing talent showcase",
-     "best viral moments this week", "shocking caught on tape"],
-    ["AI technology demo", "new gadget review", "future tech showcase",
-     "robot demonstration", "smartphone camera test", "PC build timelapse",
-     "coding timelapse", "VR gameplay", "drone tech review", "smart home setup"],
-    ["amazing nature 4k", "drone footage 4k", "extreme weather footage",
-     "wildlife encounter", "hidden travel destination", "underwater footage",
-     "timelapse nature", "national park aerial", "mountain sunrise timelapse",
-     "desert landscape aerial"],
-    ["insane sports play", "last second winner", "extreme sports compilation",
-     "gym transformation", "martial arts knockout", "basketball trick shot",
-     "football skills", "olympic moment", "skateboarding trick", "surfing big wave"],
-    ["street food sizzle", "cooking hacks compilation", "giant food challenge",
-     "dessert decoration", "restaurant kitchen tour", "spicy food challenge",
-     "food art compilation", "bbq timelapse", "pasta making", "sushi master"],
-    ["dance challenge viral", "street performance amazing", "music cover live",
-     "drum solo", "piano cover popular", "choir performance", "beatbox battle",
-     "orchestra flash mob", "guitar solo", "violin cover"],
-    ["game trailer reaction", "speedrun world record", "funny gaming moments",
-     "boss fight no damage", "minecraft build timelapse", "esports clutch",
-     "retro game glitch", "indie game trailer", "game glitch speedrun",
-     "multiplayer funny moments"],
-    ["satisfying restoration", "DIY life hack compilation", "oddly satisfying video",
-     "power washing satisfying", "hydraulic press video", "kinetic sand cutting",
-     "soap cutting asmr", "glass blowing", "woodworking timelapse", "pottery making"],
-    ["space discovery 2026", "physics experiment", "chemistry reaction",
-     "microscope footage", "deep sea creature", "volcano eruption footage",
-     "aurora timelapse", "rocket launch", "satellite footage", "solar eclipse"],
-    ["funny pet compilation", "dog reaction funny", "cat jumpscare",
-     "animal rescue story", "baby animal cute", "parrot talking",
-     "funny animal moment", "pet caught being smart", "puppy training",
-     "cat vs cucumber"],
-    ["car review 2026", "electric car test drive", "supercar sound",
-     "offroad adventure", "motorcycle ride", "car restoration timelapse",
-     "race car launch", "classic car rebuild"],
-    ["fashion haul 2026", "outfit transformation", "makeup tutorial",
-     "street style lookbook", "sneaker unboxing", "hair transformation",
-     "cosplay reveal", "runway walk"],
-]
-
-ALL_QUERY_POOL = [q for pool in TRENDING_TOPIC_POOLS for q in pool]
-
-DEFAULT_QUERIES = ALL_QUERY_POOL[:20]
-
-FALLBACK_VIDEOS = [
-    ("aqz-KE-bpKQ", "Big Buck Bunny"), ("LXb3EKWsInQ", "Costa Rica in 4K"),
-    ("ScMzIvxBSi4", "Sintel Trailer"), ("1La4QzGeaaQ", "Tears of Steel"),
-    ("R6MlUcmOul8", "Elephants Dream"), ("WhWc3b3KhnY", "Spring"),
-    ("Y-rmzh0PI3c", "Coffee Run"),
-]
-
-PIPED_INSTANCES = [
-    "https://pipedapi.kavin.rocks", "https://pipedapi.adminforge.de",
-    "https://api.piped.yt", "https://pipedapi.drgns.space",
-    "https://pipedapi.leptons.xyz",
-]
-
-INVIDIOUS_INSTANCES = [
-    "https://inv.nadeko.net", "https://yewtu.be",
-    "https://invidious.nerdvpn.de", "https://iv.melmac.space",
-    "https://invidious.privacyredirect.com", "https://vid.puffyan.us",
-    "https://invidious.lunar.icu",
-]
-
-LANG_NAMES = {"English": "en", "Español": "es", "Français": "fr",
-              "Deutsch": "de", "Português": "pt", "日本語": "ja"}
-LANG_ORDER = ["English", "Español", "Français", "Deutsch", "Português", "日本語"]
-
-LANG_STRINGS = {
-    "en": {
-        "app_title": "👑 SOCIALSLAP v17.4 – TRENDING AUTO",
-        "donate": "☕ Donate",
-        "panel_platform": "🌐 PLATFORM & CREDENTIALS",
-        "panel_ai": "🧠 AI ENGINE",
-        "panel_campaign": "♻️ CAMPAIGN & REEL SETTINGS",
-        "panel_search": "🔍 AI SEARCH QUERIES",
-        "panel_activity": "📡 AUTO-POSTER CONTROL",
-        "tab_composer": "🎞️ Composer", "tab_library": "📚 Library",
-        "tab_autoposter": "📡 Auto-Poster", "tab_log": "📜 Log",
-        "tab_accounts": "👤 Accounts", "tab_themes": "🎨 Themes",
-        "tab_daily": "⏱️ Daily Limits",
-        "lbl_provider": "Provider:", "lbl_base_url": "Base URL:",
-        "lbl_api_key": "API Key:", "lbl_model": "Model:",
-        "lbl_list_models": "🔍 Models",
-        "lbl_topic": "Topic (blank → from video):",
-        "lbl_heading": "Heading (blank → from video):",
-        "lbl_hashtags": "Tags:", "lbl_target": "Length (sec):",
-        "lbl_orientation": "Format:", "lbl_interval": "Posts / hr:",
-        "lbl_news_url": "News URL:", "lbl_video_url": "Video URL:",
-        "lbl_manual_query": "Manual query:",
-        "lbl_account_name": "Account name:",
-        "lbl_instructions": "Extra AI instructions:",
-        "lbl_post_text": "Caption (blank → from video):",
-        "lbl_queries": "One query per line:",
-        "chk_match_video": "🎬 Match text to video",
-        "chk_overlay": "🅰️ Text on video",
-        "chk_use_topic": "🎯 Use topic",
-        "chk_use_heading": "📝 Use heading",
-        "chk_video_url": "🎥 Video URL in caption",
-        "chk_news_url": "📰 News URL in caption",
-        "chk_auto_hashtags": "🏷️ AI hashtags",
-        "chk_recreate": "♻️ Recreate reel",
-        "chk_verify": "✅ Verify posts",
-        "chk_retry": "🔁 Retry on fail",
-        "chk_force": "⚡ Force re-render",
-        "chk_rotate": "🔀 Rotate queries",
-        "chk_auto_queries": "🧠 Auto-refresh queries",
-        "chk_multipost_accounts": "👥 Post to ALL saved accounts",
-        "btn_post_now": "🚀 POST NOW", "btn_post_all": "🚀 POST TO ALL",
-        "btn_start": "▶ START AUTO-POSTER", "btn_stop": "⏹ STOP",
-        "btn_fetch": "🔥 Fetch trending", "btn_render": "♻️ Render reel",
-        "btn_search": "🔍 Search", "btn_test_post": "🧪 Test real post",
-        "btn_add_lib": "➕ Add", "btn_pick_video": "📂 Pick",
-        "btn_clear_lib": "🗑️ Clear", "btn_clear_log": "🧹 Clear",
-        "btn_copy_log": "📋 Copy", "btn_save_account": "💾 Save",
-        "btn_delete_account": "🗑️ Delete", "btn_load_account": "📥 Load",
-        "btn_test": "🧪 Test", "btn_add_hashtags": "🏷️ Tags",
-        "btn_ai_caption": "✍️ Caption", "btn_polish": "💎 Polish",
-        "btn_clear_caption": "🧹 Clear", "btn_fetch_news": "📰 Fetch",
-        "btn_open_out": "📂 Output", "btn_clear_used": "🧹 Reset used",
-        "btn_save_queries": "💾 Save", "btn_ai_queries": "🧠 AI queries",
-        "btn_clear_queries": "🧹 Clear", "btn_ai_topic": "🎯 AI topic",
-        "btn_reset_daily": "🔄 Reset All Daily Counts",
-        "status_ready": "Ready — hit POST NOW or START AUTO-POSTER",
-        "msg_no_creds": "Missing credentials:", "msg_no_video": "No video available.",
-        "msg_busy": "A cycle is already running.", "msg_render_reuse": "Reusing render.",
-        "msg_failed": "{plat} failed: {err}", "msg_posted": "Posted to {plat}.",
-        "msg_safe": "Safe upload ({w}x{h}, 30fps).", "msg_used_reset": "Used list cleared.",
-        "help_text": (
-            "Auto-Poster flow:\n"
-            "1. Click POST NOW or START AUTO-POSTER.\n"
-            "2. Blank topic/heading/caption → taken from the video itself.\n"
-            "3. The clip's title, description and caption track feed the AI.\n"
-            "4. Tick 'Video URL in caption' / 'News URL in caption' to append URLs.\n"
-            "5. The video URL always follows the clip that is actually posted.\n"
-            "6. Reel defaults to 1:30 — change Length dropdown or Custom sec field.\n"
-            "7. Untick 'Text on video' to post clips with no burned-in overlay.\n"
-            "8. Tick 'Post to ALL saved accounts' to fan out to every saved account.\n"
-            "9. Every video is de-duplicated by path + content MD5 + YouTube ID.\n"
-            "10. Daily Limits tab shows live countdown per platform until usable again.\n"
-            "11. Manual query field lets you search directly; AI kicks in if no results.\n"
-            "12. 'Test real post' sends an actual text post to verify connectivity.\n"
-            "13. Any video format works — auto-transcoded to MP4/H.264 for upload.\n"
-            "14. Untick 'Use topic' / 'Use heading' to leave that field out entirely.\n"
-            "15. 'Match text to video' keeps caption and hashtags on the clip's topic.\n"
-            "16. A ding plays every time a post goes out successfully."
-        ),
-    },
-}
-for _k in LANG_ORDER:
-    _code = LANG_NAMES[_k]
-    if _code not in LANG_STRINGS:
-        LANG_STRINGS[_code] = LANG_STRINGS["en"]
-
-BADASS_THEMES = {
-    "👑 Royal Gold & Obsidian": {
-        "bg": "#000000", "panel": "#080808", "card": "#12100a",
-        "accent": "#ffd700", "accent2": "#c9a227",
-        "fg": "#ffd700", "muted": "#a89050",
-        "input_bg": "#000000", "input_fg": "#ffd700", "select": "#ffd700",
-        "btn_bg": "#d4af37", "btn_fg": "#000000",
-        "btn2_bg": "#8e44ad", "btn2_fg": "#ffffff",
-        "success": "#ffd700", "success_fg": "#000000",
-        "danger": "#e63946", "danger_fg": "#ffffff", "border": "#ffd700",
-    },
-    "⚡ Electric Plasma": {
-        "bg": "#000000", "panel": "#04101f", "card": "#0a2148",
-        "accent": "#00d4ff", "accent2": "#39ff14",
-        "fg": "#e8f7ff", "muted": "#7fb4ff",
-        "input_bg": "#000000", "input_fg": "#00d4ff", "select": "#00d4ff",
-        "btn_bg": "#00d4ff", "btn_fg": "#001018",
-        "btn2_bg": "#39ff14", "btn2_fg": "#001a05",
-        "success": "#39ff14", "success_fg": "#001a05",
-        "danger": "#ff3860", "danger_fg": "#ffffff", "border": "#00d4ff",
-    },
-    "🔥 Inferno": {
-        "bg": "#000000", "panel": "#140600", "card": "#2a0d00",
-        "accent": "#ff6b00", "accent2": "#ffd000",
-        "fg": "#ffe8d1", "muted": "#c98a55",
-        "input_bg": "#000000", "input_fg": "#ffb000", "select": "#ff6b00",
-        "btn_bg": "#ff6b00", "btn_fg": "#1a0800",
-        "btn2_bg": "#ffd000", "btn2_fg": "#1a0800",
-        "success": "#ffd000", "success_fg": "#1a0800",
-        "danger": "#dc143c", "danger_fg": "#ffffff", "border": "#ff4500",
-    },
-    "🌊 Deep Abyss": {
-        "bg": "#000000", "panel": "#021018", "card": "#04202e",
-        "accent": "#12c2e9", "accent2": "#c471ed",
-        "fg": "#d8f4ff", "muted": "#5fa8c4",
-        "input_bg": "#000000", "input_fg": "#12c2e9", "select": "#12c2e9",
-        "btn_bg": "#12c2e9", "btn_fg": "#001018",
-        "btn2_bg": "#c471ed", "btn2_fg": "#100018",
-        "success": "#2ee6a8", "success_fg": "#001a10",
-        "danger": "#f6465d", "danger_fg": "#ffffff", "border": "#12c2e9",
-    },
-    "🌸 Sakura Night": {
-        "bg": "#000000", "panel": "#150510", "card": "#2a0d1e",
-        "accent": "#ff4d94", "accent2": "#c471ed",
-        "fg": "#ffe3ef", "muted": "#c98aa8",
-        "input_bg": "#000000", "input_fg": "#ff8ab8", "select": "#ff4d94",
-        "btn_bg": "#ff4d94", "btn_fg": "#1a0010",
-        "btn2_bg": "#c471ed", "btn2_fg": "#100018",
-        "success": "#2ee6a8", "success_fg": "#001a10",
-        "danger": "#f6465d", "danger_fg": "#ffffff", "border": "#ff4d94",
-    },
-    "🌙 Neon Violet": {
-        "bg": "#000000", "panel": "#0d0518", "card": "#1d0a33",
-        "accent": "#a04df5", "accent2": "#ff2a85",
-        "fg": "#efe0ff", "muted": "#a17fc4",
-        "input_bg": "#000000", "input_fg": "#c48aff", "select": "#a04df5",
-        "btn_bg": "#a04df5", "btn_fg": "#0a0014",
-        "btn2_bg": "#ff2a85", "btn2_fg": "#ffffff",
-        "success": "#00f5d4", "success_fg": "#001a16",
-        "danger": "#ff4d6d", "danger_fg": "#ffffff", "border": "#a04df5",
-    },
-}
-DEFAULT_THEME = "👑 Royal Gold & Obsidian"
-
-AI_PROVIDERS = ["Ollama (native)", "OpenAI", "Groq", "OpenRouter",
-                "Anthropic", "Google Gemini", "Custom OpenAI-compatible"]
-AI_DEFAULT_BASE = {
-    "Ollama (native)": "http://127.0.0.1:11434",
-    "OpenAI": "https://api.openai.com/v1",
-    "Groq": "https://api.groq.com/openai/v1",
-    "OpenRouter": "https://openrouter.ai/api/v1",
-    "Anthropic": "https://api.anthropic.com/v1",
-    "Google Gemini": "https://generativelanguage.googleapis.com",
-    "Custom OpenAI-compatible": "http://127.0.0.1:8000/v1",
-}
-AI_MODELS = {
-    "Ollama (native)": ["llama3.1", "llama3.2", "llama3.2:3b", "llama3.2:1b",
-                        "mistral", "qwen2.5", "phi3"],
-    "OpenAI": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"],
-    "Groq": ["llama-3.1-70b-versatile", "mixtral-8x7b-32768"],
-    "OpenRouter": ["meta-llama/llama-3.1-70b-instruct"],
-    "Anthropic": ["claude-3-5-sonnet-latest", "claude-3-5-haiku-latest"],
-    "Google Gemini": ["gemini-1.5-pro", "gemini-1.5-flash"],
-    "Custom OpenAI-compatible": ["default"],
-}
-
-DONATE_URL = "https://buy.stripe.com/9B64gz2sAffF1w2dyO4ko02"
+def now_stamp() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-# ---------------------------------------------------------------------------
-# HELPERS
-# ---------------------------------------------------------------------------
-def hex_mix(a, b, t):
-    t = max(0.0, min(1.0, t))
-    try:
-        a = a.lstrip("#"); b = b.lstrip("#")
-        ca = tuple(int(a[i:i + 2], 16) for i in (0, 2, 4))
-        cb = tuple(int(b[i:i + 2], 16) for i in (0, 2, 4))
-        return "#%02x%02x%02x" % tuple(int(ca[i] + (cb[i] - ca[i]) * t) for i in range(3))
-    except Exception:
-        return a
-
-
-def file_md5(path, chunk=1 << 20):
-    h = hashlib.md5()
-    try:
-        with open(path, "rb") as fh:
-            while True:
-                block = fh.read(chunk)
-                if not block:
-                    break
-                h.update(block)
-        return h.hexdigest()
-    except Exception:
-        return "0"
-
-
-def file_sig(path):
-    try:
-        st = os.stat(path)
-        return f"{st.st_size}_{int(st.st_mtime)}"
-    except Exception:
-        return "0_0"
-
-
-def load_json(path, default):
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            return json.load(fh)
-    except Exception:
-        return default
-
-
-def save_json(path, data, private=False):
-    tmp = str(path) + ".tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2, ensure_ascii=False)
-        os.replace(tmp, path)
-        if private:
-            os.chmod(path, 0o600)
-    except Exception:
-        pass
-
-
-def norm_base(url):
-    return (url or "").strip().rstrip("/")
-
-
-def clip_text(text, limit):
+def clamp(text: str, limit: int) -> str:
     text = (text or "").strip()
-    return text if len(text) <= limit else text[:max(0, limit - 1)].rstrip() + "…"
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)].rstrip() + "…"
 
 
-def pick_js_runtime():
-    for rt in ("deno", "node", "bun"):
-        path = shutil.which(rt)
-        if path:
-            return rt, path
-    return None, None
-
-
-def extract_youtube_id(url):
-    if not url:
-        return None
-    m = re.search(r"(?:v=|youtu\.be/|/shorts/|/embed/)([\w-]{6,20})", url)
-    return m.group(1) if m else None
-
-
-def youtube_id_from_path(path):
-    if not path:
-        return None
-    m = re.search(r"(?:^|[/\\])src_([\w-]{6,20})\.", str(path))
-    return m.group(1) if m else None
-
-
-def looks_like_video_id(value):
-    return bool(value and re.fullmatch(r"[\w-]{6,20}", str(value)))
-
-
-def fmt_countdown(secs):
-    secs = max(0, int(secs))
-    h, rem = divmod(secs, 3600)
-    m, s = divmod(rem, 60)
-    if h >= 1:
-        return f"{h}h {m:02d}m {s:02d}s"
-    if m >= 1:
-        return f"{m}m {s:02d}s"
-    return f"{s}s"
-
-
-def _today_key():
-    return datetime.now().strftime("%Y-%m-%d")
-
-
-def _next_reset_seconds():
-    now = datetime.now()
-    tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    return max(0.0, (tomorrow - now).total_seconds())
-
-
-def _next_reset_time():
-    now = datetime.now()
-    return (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-
-
-def _pick_fresh_queries(n=6):
-    """
-    Pick n random queries ACROSS ALL CATEGORIES — different every call.
-    Guarantees at least one query from n randomly chosen categories,
-    then fills the rest from the full pool.
-    """
-    out = []
-    seen = set()
-
-    cats = random.sample(TRENDING_TOPIC_POOLS, k=min(n, len(TRENDING_TOPIC_POOLS)))
-    for cat in cats:
-        for q in random.sample(cat, k=len(cat)):
-            key = q.lower()
-            if key not in seen:
-                seen.add(key)
-                out.append(q)
-                break
-
-    remaining = [q for q in ALL_QUERY_POOL if q.lower() not in seen]
-    random.shuffle(remaining)
-    for q in remaining:
-        if len(out) >= n:
-            break
-        out.append(q)
-        seen.add(q.lower())
-
-    random.shuffle(out)
-    return out[:n]
-
-
-def _pick_random_category_query():
-    cat = random.choice(TRENDING_TOPIC_POOLS)
-    return random.choice(cat)
-
-
-def strip_html(text):
-    return re.sub(r"(?s)<[^>]+>", " ", text or "")
-
-
-# ---------------------------------------------------------------------------
-# DAILY STATE TRACKER
-# ---------------------------------------------------------------------------
-class DailyState:
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.data = load_json(DAILY_STATE_FILE,
-                              {"date": _today_key(), "counts": {}, "limits": {}})
-        self._rollover_if_needed()
-
-    def _rollover_if_needed(self):
-        today = _today_key()
-        if self.data.get("date") != today:
-            self.data["date"] = today
-            self.data["counts"] = {}
-            self._save_locked()
-            return True
-        return False
-
-    def _save_locked(self):
-        save_json(DAILY_STATE_FILE, self.data)
-
-    def get_limit(self, platform):
-        with self.lock:
-            lim = self.data.get("limits", {}).get(platform)
-            if lim is None:
-                lim = DAILY_LIMITS_DEFAULT.get(platform, 50)
-            return int(lim)
-
-    def set_limit(self, platform, limit):
-        with self.lock:
-            self.data.setdefault("limits", {})[platform] = max(1, int(limit))
-            self._save_locked()
-
-    def get_count(self, platform):
-        with self.lock:
-            self._rollover_if_needed()
-            return int(self.data.get("counts", {}).get(platform, 0))
-
-    def record_post(self, platform):
-        with self.lock:
-            self._rollover_if_needed()
-            cur = int(self.data.get("counts", {}).get(platform, 0))
-            self.data.setdefault("counts", {})[platform] = cur + 1
-            self._save_locked()
-
-    def can_post(self, platform):
-        with self.lock:
-            self._rollover_if_needed()
-            count = int(self.data.get("counts", {}).get(platform, 0))
-            limit = int(self.data.get("limits", {}).get(
-                platform, DAILY_LIMITS_DEFAULT.get(platform, 50)))
-            if count < limit:
-                return True, 0.0, count, limit
-            return False, _next_reset_seconds(), count, limit
-
-    def force_rollover_check(self):
-        with self.lock:
-            return self._rollover_if_needed()
-
-    def reset_all_counts(self):
-        with self.lock:
-            self.data["counts"] = {}
-            self.data["date"] = _today_key()
-            self._save_locked()
-
-
-# ---------------------------------------------------------------------------
-# FFMPEG COMPATIBILITY
-# ---------------------------------------------------------------------------
-_FFMPEG_SYNC_ARGS = None
-
-
-def ffmpeg_sync_args():
-    global _FFMPEG_SYNC_ARGS
-    if _FFMPEG_SYNC_ARGS is not None:
-        return _FFMPEG_SYNC_ARGS
-    major = 99
+def run(cmd, timeout=300, capture=True):
+    """Run a subprocess, never raise."""
     try:
-        p = subprocess.run(["ffmpeg", "-version"],
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
-        txt = (p.stdout or b"").decode(errors="ignore")
-        m = re.search(r"ffmpeg version n?(\d+)\.", txt)
-        if m:
-            major = int(m.group(1))
+        return subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+            stderr=subprocess.PIPE if capture else subprocess.DEVNULL,
+            timeout=timeout,
+        )
+    except FileNotFoundError:
+        return None
+    except subprocess.TimeoutExpired:
+        return None
+    except Exception:
+        return None
+
+
+def sha1_of(path: Path) -> str:
+    h = hashlib.sha1()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def default_config() -> dict:
+    """Blank template. Every secret is empty until the user fills it in."""
+    return {
+        "_note": "Secrets live here. This file is created on first run. Keep it out of git.",
+        "accounts": {
+            "email": "",
+            "password": "",
+            "facebook": {"page_id": "", "page_token": ""},
+            "bluesky": {"handle": "", "app_password": "", "pds": "https://bsky.social"},
+            "mastodon": {"instance": "", "token": ""},
+            "linkedin": {"author_urn": "", "token": ""},
+            "x": {"api_key": "", "api_secret": "", "access_token": "", "access_secret": ""},
+            "threads": {"user_id": "", "token": ""},
+            "telegram": {"bot_token": "", "chat_id": ""},
+        },
+        "ai": {
+            "provider": "ollama",
+            "model": "",
+            "base_url": "http://127.0.0.1:11434",
+            "api_key": "",
+            "temperature": 0.7,
+            "system_prompt": (
+                "You write short, punchy social captions. Ground every claim in the "
+                "supplied video metadata. Never invent facts."
+            ),
+        },
+        "behaviour": {
+            "enabled_platforms": ["bluesky"],
+            "use_topic": True,
+            "use_heading": True,
+            "burn_overlay": False,
+            "play_ding": True,
+            "mute_ding": False,
+            "per_platform_daily_cap": 12,
+            "delay_between_posts": 45,
+            "download_dir": "downloads",
+            "output_dir": "output",
+            "platforms": {p: {} for p in PLATFORMS},
+        },
+        "topic": "",
+        "heading": "",
+    }
+
+
+def deep_merge(base: dict, over: dict) -> dict:
+    out = dict(base)
+    for key, val in (over or {}).items():
+        if isinstance(val, dict) and isinstance(out.get(key), dict):
+            out[key] = deep_merge(out[key], val)
+        else:
+            out[key] = val
+    return out
+
+
+class Config:
+    def __init__(self, path: Path):
+        self.path = path
+        self.data = default_config()
+
+    def load(self):
+        if self.path.exists():
+            try:
+                self.data = deep_merge(self.data, json.loads(self.path.read_text("utf-8")))
+            except Exception:
+                pass
+        else:
+            self.save()
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(self.data, indent=2), "utf-8")
+
+    def get(self, *keys, default=""):
+        node = self.data
+        for key in keys:
+            if not isinstance(node, dict) or key not in node:
+                return default
+            node = node[key]
+        return node
+
+    def set(self, value, *keys):
+        node = self.data
+        for key in keys[:-1]:
+            node = node.setdefault(key, {})
+        node[keys[-1]] = value
+
+
+class DailyState:
+    """Per-platform daily counters, persisted and reset on date rollover."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.today = date.today().isoformat()
+        self.counts = {p: 0 for p in PLATFORMS}
+        self.load()
+
+    def load(self):
+        try:
+            raw = json.loads(self.path.read_text("utf-8"))
+            if raw.get("date") == self.today:
+                for p in PLATFORMS:
+                    self.counts[p] = int(raw.get("counts", {}).get(p, 0))
+        except Exception:
+            pass
+
+    def save(self):
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(
+                json.dumps({"date": self.today, "counts": self.counts}, indent=2), "utf-8"
+            )
+        except Exception:
+            pass
+
+    def bump(self, platform: str):
+        if date.today().isoformat() != self.today:
+            self.today = date.today().isoformat()
+            self.counts = {p: 0 for p in PLATFORMS}
+        self.counts[platform] = self.counts.get(platform, 0) + 1
+        self.save()
+
+    def left(self, platform: str, cap: int) -> int:
+        if date.today().isoformat() != self.today:
+            return cap
+        return max(0, cap - self.counts.get(platform, 0))
+
+
+# --------------------------------------------------------------------------
+# Audio
+# --------------------------------------------------------------------------
+
+def play_ding(ui_bell=None, mute=False):
+    """Success chime with layered fallbacks. Runs off the UI thread."""
+    if mute:
+        return
+
+    def worker():
+        if os.name == "nt":
+            try:
+                import winsound
+                for freq in (1180, 1480):
+                    winsound.Beep(freq, 110)
+                return
+            except Exception:
+                pass
+
+        system = "darwin" if sys.platform == "darwin" else "linux"
+        for f in SOUND_FILES.get(system, []):
+            if not Path(f).exists():
+                continue
+            player = "afplay" if system == "darwin" else (
+                shutil.which("paplay") or shutil.which("pw-play") or shutil.which("aplay")
+            )
+            if not player:
+                continue
+            if run([player, f], timeout=8) is not None:
+                return
+
+        if shutil.which("ffplay"):
+            run(
+                [FFPLAY, "-nodisp", "-autoexit", "-loglevel", "quiet",
+                 "-f", "lavfi", "-i", "sine=frequency=1180:duration=0.18"],
+                timeout=10,
+            )
+            return
+
+        try:
+            print("\a", end="", flush=True)
+        except Exception:
+            pass
+
+    threading.Thread(target=worker, daemon=True).start()
+    if ui_bell:
+        try:
+            ui_bell()
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------------------
+# Video inspection
+# --------------------------------------------------------------------------
+
+def _ffprobe_ok(path: Path):
+    res = run([FFPROBE, "-v", "quiet", "-print_format", "json",
+               "-show_format", "-show_streams", str(path)], timeout=60)
+    if not res or res.returncode != 0:
+        return None
+    try:
+        return json.loads(res.stdout.decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def _video_decodes(path: Path) -> bool:
+    res = run([FFMPEG, "-v", "error", "-i", str(path), "-f", "null", "-"], timeout=180)
+    return bool(res) and res.returncode == 0 and not res.stderr.strip()
+
+
+def _is_uploadable(path: Path) -> bool:
+    if not path.exists() or path.suffix.lower() != ".mp4":
+        return False
+    probe = _ffprobe_ok(path)
+    if not probe:
+        return False
+    duration = float(probe.get("format", {}).get("duration") or 0)
+    if duration <= 0 or duration > BSKY_MAX_SECONDS:
+        return False
+    video = [s for s in probe.get("streams", []) if s.get("codec_type") == "video"]
+    if not video or video[0].get("codec_name") != "h264":
+        return False
+    if video[0].get("pix_fmt") not in ("yuv420p", "yuvj420p"):
+        return False
+    if video[0].get("width", 1) % 2 or video[0].get("height", 1) % 2:
+        return False
+    with open(path, "rb") as fh:
+        head = fh.read(2_000_000)
+    moov, mdat = head.find(b"moov"), head.find(b"mdat")
+    if moov == -1 or (mdat != -1 and moov > mdat):
+        return False
+    return _video_decodes(path)
+
+
+def _ensure_uploadable_mp4(src: Path, force=False) -> Path:
+    """Return a probe-safe MP4, transcoding when needed. Retries once."""
+    if not force and _is_uploadable(src):
+        return src
+
+    def build(target: Path) -> bool:
+        res = run([
+            FFMPEG, "-y", "-i", str(src),
+            "-t", str(BSKY_MAX_SECONDS),
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
+            "-pix_fmt", "yuv420p", "-profile:v", "high", "-level", "4.1",
+            "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
+            "-movflags", "+faststart", str(target),
+        ], timeout=900)
+        return bool(res) and res.returncode == 0 and _is_uploadable(target)
+
+    target = OUTPUT_DIR / (src.stem + "_upload.mp4")
+    if build(target):
+        return target
+    target.unlink(missing_ok=True)
+    if build(target):
+        return target
+    raise RuntimeError("Could not produce an uploadable MP4 for " + src.name)
+
+
+def _cached_render(src: Path, opts: dict) -> Path:
+    """Hash-keyed render cache, revalidated before reuse."""
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    key = sha1_of(src) + json.dumps(opts, sort_keys=True)
+    target = OUTPUT_DIR / (hashlib.sha1(key.encode()).hexdigest()[:16] + ".mp4")
+    if target.exists() and _is_uploadable(target):
+        return target
+    return _ensure_uploadable_mp4(src, force=True)
+
+
+# --------------------------------------------------------------------------
+# Video metadata / transcript grounding
+# --------------------------------------------------------------------------
+
+def _bind_video_source(url_map: dict, path: Path, url: str):
+    if path and url:
+        url_map[str(Path(path).resolve())] = url
+
+
+def _resolve_video_url(url_map: dict, path: Path):
+    return url_map.get(str(Path(path).resolve())) if path else None
+
+
+def _video_meta(url: str, video_id: str = "") -> dict:
+    """Best-effort metadata: title, author, description, duration, transcript."""
+    meta = {"id": video_id, "url": url, "title": "", "author": "",
+            "description": "", "duration": 0, "transcript": ""}
+    if not url:
+        return meta
+    vid = video_id or extract_video_id(url)
+    meta["id"] = vid or ""
+
+    if vid:
+        try:
+            res = requests.get(
+                "https://www.youtube.com/oembed",
+                params={"url": f"https://www.youtube.com/watch?v={vid}", "format": "json"},
+                timeout=15,
+            )
+            if res.ok:
+                j = res.json()
+                meta["title"] = j.get("title", "")
+                meta["author"] = j.get("author_name", "")
+        except Exception:
+            pass
+
+    try:
+        res = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+        if res.ok:
+            html = res.text
+            def grab(prop):
+                m = re.search(
+                    r'<meta[^>]+(?:property|name)="%s"[^>]+content="([^"]*)"' % re.escape(prop),
+                    html,
+                )
+                return m.group(1) if m else ""
+            meta["title"] = meta["title"] or grab("og:title")
+            meta["description"] = grab("og:description") or grab("description")
+            dur = re.search(r'"lengthSeconds":"(\d+)"', html)
+            if dur:
+                meta["duration"] = int(dur.group(1))
+            else:
+                t = re.search(r'itemprop="duration" content="PT(\d+)M?(\d+)?S?"', html)
+                if t:
+                    meta["duration"] = int(t.group(1)) * 60 + int(t.group(2) or 0)
     except Exception:
         pass
-    _FFMPEG_SYNC_ARGS = ["-fps_mode", "cfr"] if major >= 5 else ["-vsync", "cfr"]
-    return _FFMPEG_SYNC_ARGS
+
+    meta["transcript"] = _fetch_video_transcript(vid) if vid else ""
+    return meta
 
 
-# ---------------------------------------------------------------------------
-# POST DING
-# ---------------------------------------------------------------------------
-def play_ding(freq=1180, dur=170):
-    """
-    Audible confirmation for a successful post. Tries, in order:
-    winsound (Windows), system sound players with a known alert file,
-    ffplay with a synthesised tone, then the terminal bell.
-    """
-    if HAS_WINSOUND:
-        try:
-            winsound.Beep(freq, dur)
-            return
-        except Exception:
-            pass
-        try:
-            winsound.MessageBeep(winsound.MB_ICONASTERISK)
-            return
-        except Exception:
-            pass
+def _fetch_video_transcript(video_id: str) -> str:
+    """Pull caption-track text for AI grounding. Empty string on failure."""
+    if not video_id:
+        return ""
+    try:
+        res = requests.get(
+            "https://www.youtube.com/api/timedtext",
+            params={"lang": "en", "v": video_id, "kind": "asr", "fmt": "json3"},
+            timeout=20,
+        )
+        if res.ok and res.text.strip():
+            raw = res.json()
+            chunks = []
+            for ev in raw.get("events", []):
+                for seg in ev.get("segs", []) or []:
+                    t = (seg.get("utf8") or "").strip()
+                    if t and t != "\n":
+                        chunks.append(t)
+            text = " ".join(chunks).strip()
+            if text:
+                return text[:TRANSCRIPT_MAX_CHARS]
+    except Exception:
+        pass
+    return ""
 
-    devnull = subprocess.DEVNULL
-    players = (("paplay", ()), ("pw-play", ()), ("aplay", ()), ("afplay", ()))
-    for name, extra in players:
-        exe = shutil.which(name)
-        if not exe:
-            continue
-        for snd in SOUND_FILES:
-            if not os.path.isfile(snd):
-                continue
+
+def _context_block(meta: dict) -> str:
+    lines = []
+    if meta.get("title"):
+        lines.append("Title: " + meta["title"])
+    if meta.get("author"):
+        lines.append("Channel: " + meta["author"])
+    if meta.get("duration"):
+        lines.append(f"Duration: {meta['duration']}s")
+    if meta.get("description"):
+        lines.append("Description: " + meta["description"][:800])
+    if meta.get("transcript"):
+        lines.append("Transcript excerpt: " + meta["transcript"][:TRANSCRIPT_MAX_CHARS])
+    return "\n".join(lines).strip()
+
+
+def _matches_video(caption: str, meta: dict) -> bool:
+    """Reject captions that share no meaningful term with the video."""
+    if not caption or not meta:
+        return True
+    words = {w for w in re.findall(r"[a-z]{4,}", (meta.get("title", "") + " " +
+                                                   meta.get("description", "")).lower())}
+    if not words:
+        return True
+    return bool(words & set(re.findall(r"[a-z]{4,}", caption.lower())))
+
+
+def extract_video_id(url: str) -> str:
+    if not url:
+        return ""
+    parsed = urllib.parse.urlparse(url)
+    if "youtu.be" in parsed.netloc:
+        return parsed.path.strip("/").split("/")[0]
+    q = urllib.parse.parse_qs(parsed.query)
+    if "v" in q:
+        return q["v"][0]
+    m = re.search(r"/(?:shorts|embed|v)/([\w-]{6,})", parsed.path)
+    return m.group(1) if m else ""
+
+
+# --------------------------------------------------------------------------
+# Download chain
+# --------------------------------------------------------------------------
+
+def download_video(url: str, dest_dir: Path, video_id: str = "") -> Path:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    vid = video_id or extract_video_id(url)
+    target = dest_dir / f"{vid or int(time.time())}.mp4"
+
+    if vid:
+        for host in ("https://inv.nadeko.net", "https://yewtu.be", "https://pipedapi.kavin.rocks"):
             try:
-                subprocess.run([exe, *extra, snd], stdout=devnull,
-                               stderr=devnull, timeout=5)
-                return
+                if "pipedapi" in host:
+                    api = f"{host}/streams/{vid}"
+                    j = requests.get(api, timeout=20).json()
+                    cand = [s for s in j.get("videoStreams", []) if s.get("videoOnly") is False]
+                    cand.sort(key=lambda s: s.get("bitrate", 0))
+                    if cand:
+                        stream = cand[0]["url"]
+                    else:
+                        continue
+                else:
+                    stream = f"{host}/latest_version?id={vid}&itag=18"
+                with requests.get(stream, stream=True, timeout=60) as res:
+                    if res.ok and "video" in res.headers.get("Content-Type", ""):
+                        with open(target, "wb") as fh:
+                            for chunk in res.iter_content(1 << 16):
+                                fh.write(chunk)
+                        if target.stat().st_size > 20000:
+                            return target
             except Exception:
                 continue
 
-    ffplay = shutil.which("ffplay")
-    if ffplay:
-        try:
-            subprocess.run(
-                [ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet",
-                 "-f", "lavfi", "-i",
-                 f"sine=frequency={freq}:duration={dur / 1000.0}"],
-                stdout=devnull, stderr=devnull, timeout=6)
-            return
-        except Exception:
-            pass
+    if shutil.which("yt-dlp"):
+        res = run([shutil.which("yt-dlp"), "-f", "mp4/best", "-o", str(target), url], timeout=900)
+        if res and res.returncode == 0 and target.exists():
+            return target
 
+    raise RuntimeError("All download methods failed for " + url)
+
+
+# --------------------------------------------------------------------------
+# AI captioning
+# --------------------------------------------------------------------------
+
+def ask_ai(cfg: Config, prompt: str) -> str:
+    provider = cfg.get("ai", "provider", default="ollama")
+    model = cfg.get("ai", "model")
+    system = cfg.get("ai", "system_prompt")
+    temp = float(cfg.get("ai", "temperature", default=0.7) or 0.7)
+
+    if provider == "ollama":
+        base = cfg.get("ai", "base_url", default="http://127.0.0.1:11434").rstrip("/")
+        res = requests.post(
+            f"{base}/api/chat",
+            json={"model": model, "stream": False, "options": {"temperature": temp},
+                  "messages": [{"role": "system", "content": system},
+                               {"role": "user", "content": prompt}]},
+            timeout=180,
+        )
+        res.raise_for_status()
+        return (res.json().get("message", {}) or {}).get("content", "").strip()
+
+    key = cfg.get("ai", "api_key")
+    if provider == "openai":
+        res = requests.post(
+            "https://api.openai.com/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": model, "temperature": temp,
+                  "messages": [{"role": "system", "content": system},
+                               {"role": "user", "content": prompt}]},
+            timeout=180,
+        )
+        res.raise_for_status()
+        return res.json()["choices"][0]["message"]["content"].strip()
+
+    if provider == "anthropic":
+        res = requests.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
+            json={"model": model, "max_tokens": 1024, "temperature": temp, "system": system,
+                  "messages": [{"role": "user", "content": prompt}]},
+            timeout=180,
+        )
+        res.raise_for_status()
+        return "".join(b.get("text", "") for b in res.json().get("content", [])).strip()
+
+    if provider == "gemini":
+        res = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            params={"key": key},
+            json={"systemInstruction": {"parts": [{"text": system}]},
+                  "contents": [{"parts": [{"text": prompt}]}],
+                  "generationConfig": {"temperature": temp}},
+            timeout=180,
+        )
+        res.raise_for_status()
+        return "".join(
+            p.get("text", "")
+            for c in res.json().get("candidates", [])
+            for p in c.get("content", {}).get("parts", [])
+        ).strip()
+
+    raise RuntimeError("Unknown AI provider: " + provider)
+
+
+def build_prompt(cfg: Config, meta: dict, platform: str) -> str:
+    parts = [f"Write one {platform} caption."]
+    if cfg.get("behaviour", "use_topic") and cfg.get("topic"):
+        parts.append("Topic: " + cfg.get("topic"))
+    if cfg.get("behaviour", "use_heading") and cfg.get("heading"):
+        parts.append("Required heading: " + cfg.get("heading"))
+    block = _context_block(meta)
+    if block:
+        parts.append("Video metadata:\n" + block)
+    parts.append(f"Hard limit: {PLATFORM_LIMITS.get(platform, 280)} characters.")
+    return "\n\n".join(parts)
+
+
+# --------------------------------------------------------------------------
+# Platform posters
+# --------------------------------------------------------------------------
+
+class PosterError(RuntimeError):
+    pass
+
+
+def post_facebook(cfg, text, video: Path = None):
+    page_id = cfg.get("accounts", "facebook", "page_id")
+    token = cfg.get("accounts", "facebook", "page_token")
+    if not (page_id and token):
+        raise PosterError("Facebook page id / token missing")
+    if video:
+        url = f"https://graph.facebook.com/v20.0/{page_id}/videos"
+        with open(video, "rb") as fh:
+            res = requests.post(url, data={"description": text, "access_token": token},
+                                files={"source": fh}, timeout=900)
+    else:
+        res = requests.post(f"https://graph.facebook.com/v20.0/{page_id}/feed",
+                            data={"message": text, "access_token": token}, timeout=120)
+    if not res.ok:
+        raise PosterError("Facebook: " + res.text[:300])
+    return res.json().get("id", "ok")
+
+
+def bsky_session(cfg):
+    pds = (cfg.get("accounts", "bluesky", "pds") or "https://bsky.social").rstrip("/")
+    handle = cfg.get("accounts", "bluesky", "handle")
+    pw = cfg.get("accounts", "bluesky", "app_password")
+    if not (handle and pw):
+        raise PosterError("Bluesky handle / app password missing")
+    res = requests.post(f"{pds}/xrpc/com.atproto.server.createSession",
+                        json={"identifier": handle, "password": pw}, timeout=60)
+    if not res.ok:
+        raise PosterError("Bluesky login: " + res.text[:300])
+    return pds, res.json()
+
+
+def post_bluesky(cfg, text, video: Path = None):
+    pds, sess = bsky_session(cfg)
+    did = sess["did"]
+    headers = {"Authorization": f"Bearer {sess['accessJwt']}"}
+
+    embed = None
+    if video:
+        video = _ensure_uploadable_mp4(video)
+
+        limits = requests.get(f"{pds}/xrpc/app.bsky.video.getUploadLimits",
+                              headers=headers, timeout=30)
+        if limits.ok:
+            j = limits.json()
+            if not j.get("canUpload", True):
+                raise PosterError("Bluesky upload limit reached")
+
+        auth = requests.get(f"{pds}/xrpc/com.atproto.server.getServiceAuth",
+                            params={"aud": "did:web:bsky.social", "lxm": "com.atproto.repo.uploadBlob"},
+                            headers=headers, timeout=30)
+        if not auth.ok:
+            raise PosterError("Bluesky service auth: " + auth.text[:300])
+        token = auth.json().get("token")
+
+        with open(video, "rb") as fh:
+            up = requests.post(
+                f"{pds}/xrpc/app.bsky.video.uploadVideo",
+                params={"did": did, "name": video.name},
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "video/mp4"},
+                data=fh, timeout=1800,
+            )
+        if not up.ok:
+            raise PosterError("Bluesky video upload: " + up.text[:300])
+
+        job = up.json()
+        job_id = job.get("jobId")
+        blob = job.get("blob")
+        waited = 0
+        while job_id and waited < 900:
+            st = requests.get(f"{pds}/xrpc/app.bsky.video.getJobStatus",
+                              params={"jobId": job_id}, headers=headers, timeout=60)
+            if st.ok:
+                info = st.json().get("jobStatus", {})
+                state = info.get("state")
+                if state == "JOB_STATE_COMPLETED":
+                    blob = info.get("blob")
+                    break
+                if state == "JOB_STATE_FAILED":
+                    raise PosterError("Bluesky transcode failed: " + str(info.get("message", ""))[:200])
+            time.sleep(3)
+            waited += 3
+        if not blob:
+            raise PosterError("Bluesky never returned a video blob")
+
+        probe = _ffprobe_ok(video) or {}
+        dims = [s for s in probe.get("streams", []) if s.get("codec_type") == "video"]
+        w = dims[0].get("width", 720) if dims else 720
+        h = dims[0].get("height", 1280) if dims else 1280
+        embed = {"$type": "app.bsky.embed.video", "video": blob,
+                 "aspectRatio": {"width": w, "height": h}}
+
+    record = {"$type": "app.bsky.feed.post", "text": clamp(text, 300),
+              "createdAt": datetime.utcnow().isoformat(timespec="seconds") + "Z"}
+    if embed:
+        record["embed"] = embed
+
+    res = requests.post(f"{pds}/xrpc/com.atproto.repo.createRecord",
+                        headers=headers,
+                        json={"repo": did, "collection": "app.bsky.feed.post", "record": record},
+                        timeout=120)
+    if not res.ok:
+        raise PosterError("Bluesky post: " + res.text[:300])
+    return res.json().get("uri", "ok")
+
+
+def post_mastodon(cfg, text, video: Path = None):
+    inst = (cfg.get("accounts", "mastodon", "instance") or "").rstrip("/")
+    token = cfg.get("accounts", "mastodon", "token")
+    if not (inst and token):
+        raise PosterError("Mastodon instance / token missing")
+    headers = {"Authorization": f"Bearer {token}"}
+    ids = []
+    if video:
+        with open(video, "rb") as fh:
+            up = requests.post(f"{inst}/api/v2/media", headers=headers,
+                               files={"file": fh}, data={"description": clamp(text, 400)}, timeout=1800)
+        if not up.ok:
+            raise PosterError("Mastodon upload: " + up.text[:300])
+        ids.append(up.json()["id"])
+    data = {"status": clamp(text, 500)}
+    if ids:
+        data["media_ids[]"] = ids
+    res = requests.post(f"{inst}/api/v1/statuses", headers=headers, data=data, timeout=120)
+    if not res.ok:
+        raise PosterError("Mastodon post: " + res.text[:300])
+    return res.json().get("url", "ok")
+
+
+def post_linkedin(cfg, text, video: Path = None):
+    token = cfg.get("accounts", "linkedin", "token")
+    author = cfg.get("accounts", "linkedin", "author_urn")
+    if not (token and author):
+        raise PosterError("LinkedIn token / author urn missing")
+    headers = {"Authorization": f"Bearer {token}", "X-Restli-Protocol-Version": "2.0.0"}
+    body = {
+        "author": author,
+        "lifecycleState": "PUBLISHED",
+        "specificContent": {"com.linkedin.ugc.ShareContent": {
+            "shareCommentary": {"text": clamp(text, 3000)},
+            "shareMediaCategory": "NONE",
+        }},
+        "visibility": {"com.linkedin.ugc.MemberNetworkVisibility": "PUBLIC"},
+    }
+    if video:
+        reg = requests.post("https://api.linkedin.com/v2/assets?action=registerUpload",
+                            headers=headers,
+                            json={"registerUploadRequest": {
+                                "recipes": ["urn:li:digitalmediaRecipe:feedshare-video"],
+                                "owner": author,
+                                "serviceRelationships": [{"relationshipType": "OWNER",
+                                                          "identifier": "urn:li:userGeneratedContent"}]}},
+                            timeout=120)
+        if not reg.ok:
+            raise PosterError("LinkedIn register: " + reg.text[:300])
+        val = reg.json()["value"]
+        upload_url = val["uploadMechanism"][
+            "com.linkedin.digitalmedia.uploading.MediaUploadHttpRequest"]["uploadUrl"]
+        with open(video, "rb") as fh:
+            up = requests.put(upload_url, headers={"Authorization": f"Bearer {token}"},
+                              data=fh, timeout=1800)
+        if not up.ok:
+            raise PosterError("LinkedIn upload: " + up.text[:300])
+        sc = body["specificContent"]["com.linkedin.ugc.ShareContent"]
+        sc["shareMediaCategory"] = "VIDEO"
+        sc["media"] = [{"status": "READY", "media": val["asset"],
+                        "title": {"text": clamp(text.split("\n")[0], 120)}}]
+    res = requests.post("https://api.linkedin.com/v2/ugcPosts", headers=headers,
+                        json=body, timeout=180)
+    if not res.ok:
+        raise PosterError("LinkedIn post: " + res.text[:300])
+    return res.headers.get("x-restli-id", "ok")
+
+
+def post_x(cfg, text, video: Path = None):
     try:
-        sys.stdout.write("\a")
-        sys.stdout.flush()
+        from requests_oauthlib import OAuth1Session
     except Exception:
-        pass
+        raise PosterError("requests-oauthlib not installed for X")
+    sess = OAuth1Session(
+        cfg.get("accounts", "x", "api_key"),
+        cfg.get("accounts", "x", "api_secret"),
+        cfg.get("accounts", "x", "access_token"),
+        cfg.get("accounts", "x", "access_secret"),
+    )
+    media_ids = []
+    if video:
+        with open(video, "rb") as fh:
+            up = sess.post("https://upload.twitter.com/1.1/media/upload.json",
+                           files={"media": fh}, timeout=1800)
+        if not up.ok:
+            raise PosterError("X upload: " + up.text[:300])
+        media_ids.append(str(up.json()["media_id_string"]))
+    payload = {"text": clamp(text, 280)}
+    if media_ids:
+        payload["media"] = {"media_ids": media_ids}
+    res = sess.post("https://api.twitter.com/2/tweets", json=payload, timeout=120)
+    if not res.ok:
+        raise PosterError("X post: " + res.text[:300])
+    return res.json().get("data", {}).get("id", "ok")
 
 
-# ---------------------------------------------------------------------------
-# ANIMATED BACKGROUND
-# ---------------------------------------------------------------------------
-class AnimatedBackground(tk.Canvas):
-    def __init__(self, parent, app):
-        super().__init__(parent, highlightthickness=0, bd=0)
-        self.app = app
-        self.parts = []
-        self._running = True
-        self._scan_y = 0
-        self._scan_id = self.create_line(0, 0, 0, 0)
-        self.bind("<Configure>", self._rebuild)
-        self.after(400, self._animate)
-
-    def _rebuild(self, _evt=None):
-        if not self._running:
-            return
-        try:
-            c = self.app.theme()
-            self.configure(bg=c["bg"])
-            self.delete("dot")
-            self.parts.clear()
-            w = max(1, self.winfo_width())
-            h = max(1, self.winfo_height())
-            for _ in range(22):
-                r = random.randint(1, 3)
-                x, y = random.uniform(0, w), random.uniform(0, h)
-                pid = self.create_oval(x - r, y - r, x + r, y + r,
-                                       outline=c["accent"], fill=c["accent"], tags="dot")
-                self.parts.append({"id": pid, "x": x, "y": y,
-                                   "dx": random.uniform(-0.5, 0.5),
-                                   "dy": random.uniform(-0.5, 0.5),
-                                   "r": r, "hue": random.random()})
-        except Exception:
-            pass
-
-    def _animate(self):
-        if not self._running:
-            return
-        try:
-            c = self.app.theme()
-            w = max(1, self.winfo_width())
-            h = max(1, self.winfo_height())
-            t = time.time()
-            for p in self.parts:
-                p["x"] += p["dx"]
-                p["y"] += p["dy"]
-                if p["x"] < 0 or p["x"] > w:
-                    p["dx"] = -p["dx"]
-                if p["y"] < 0 or p["y"] > h:
-                    p["dy"] = -p["dy"]
-                r = p["r"]
-                self.coords(p["id"], p["x"] - r, p["y"] - r, p["x"] + r, p["y"] + r)
-                pulse = 0.25 + 0.75 * (0.5 + 0.5 * math.sin(t * 1.8 + p["hue"] * 6.28))
-                col = hex_mix(c["bg"], c["accent"], pulse * 0.9)
-                self.itemconfigure(p["id"], fill=col, outline=col)
-            self._scan_y = (self._scan_y + 2.5) % max(1, h)
-            self.coords(self._scan_id, 0, self._scan_y, w, self._scan_y)
-            self.itemconfigure(self._scan_id, fill=hex_mix(c["bg"], c["accent"], 0.35))
-        except Exception:
-            pass
-        self.after(33, self._animate)
-
-    def stop(self):
-        self._running = False
+def post_threads(cfg, text, video: Path = None):
+    uid = cfg.get("accounts", "threads", "user_id")
+    token = cfg.get("accounts", "threads", "token")
+    if not (uid and token):
+        raise PosterError("Threads user id / token missing")
+    base = f"https://graph.threads.net/v1.0/{uid}"
+    if video:
+        create = requests.post(f"{base}/threads", data={
+            "media_type": "VIDEO", "video_url": video if str(video).startswith("http") else "",
+            "text": clamp(text, 500), "access_token": token}, timeout=120)
+        if not create.ok or not str(video).startswith("http"):
+            return post_threads(cfg, clamp(text, 500), None)
+        cid = create.json()["id"]
+        for _ in range(60):
+            st = requests.get(f"https://graph.threads.net/v1.0/{cid}",
+                              params={"fields": "status", "access_token": token}, timeout=60)
+            if st.ok and st.json().get("status") == "FINISHED":
+                break
+            time.sleep(5)
+        res = requests.post(f"{base}/threads_publish",
+                            data={"creation_id": cid, "access_token": token}, timeout=120)
+    else:
+        create = requests.post(f"{base}/threads", data={
+            "media_type": "TEXT", "text": clamp(text, 500), "access_token": token}, timeout=120)
+        if not create.ok:
+            raise PosterError("Threads create: " + create.text[:300])
+        res = requests.post(f"{base}/threads_publish",
+                            data={"creation_id": create.json()["id"], "access_token": token},
+                            timeout=120)
+    if not res.ok:
+        raise PosterError("Threads publish: " + res.text[:300])
+    return res.json().get("id", "ok")
 
 
-# ---------------------------------------------------------------------------
-# SCROLLABLE FRAME / NEON PANEL
-# ---------------------------------------------------------------------------
-class ScrollableFrame(tk.Frame):
-    def __init__(self, parent, app, **kwargs):
-        super().__init__(parent, **kwargs)
-        self.app = app
-        self.canvas = tk.Canvas(self, highlightthickness=0, bd=0)
-        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
-        self.inner = tk.Frame(self.canvas)
-        self._win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
-        self.canvas.configure(yscrollcommand=self.scrollbar.set)
-        self.canvas.pack(side="left", fill="both", expand=True)
-        self.scrollbar.pack(side="right", fill="y")
-        self.inner.bind("<Configure>", self._on_inner)
-        self.canvas.bind("<Configure>", self._on_canvas)
-        self.canvas.bind("<Enter>", self._bind_wheel)
-        self.canvas.bind("<Leave>", self._unbind_wheel)
-
-    def _on_inner(self, _e=None):
-        try:
-            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
-        except Exception:
-            pass
-
-    def _on_canvas(self, event):
-        try:
-            self.canvas.itemconfigure(self._win, width=event.width)
-        except Exception:
-            pass
-
-    def _bind_wheel(self, _e=None):
-        self.canvas.bind_all("<MouseWheel>", self._on_wheel)
-        self.canvas.bind_all("<Button-4>", self._on_wheel)
-        self.canvas.bind_all("<Button-5>", self._on_wheel)
-
-    def _unbind_wheel(self, _e=None):
-        self.canvas.unbind_all("<MouseWheel>")
-        self.canvas.unbind_all("<Button-4>")
-        self.canvas.unbind_all("<Button-5>")
-
-    def _on_wheel(self, event):
-        try:
-            if getattr(event, "num", None) == 4:
-                self.canvas.yview_scroll(-2, "units")
-            elif getattr(event, "num", None) == 5:
-                self.canvas.yview_scroll(2, "units")
-            else:
-                delta = -1 if event.delta > 0 else 1
-                self.canvas.yview_scroll(delta * 2, "units")
-        except Exception:
-            pass
+def post_telegram(cfg, text, video: Path = None):
+    token = cfg.get("accounts", "telegram", "bot_token")
+    chat = cfg.get("accounts", "telegram", "chat_id")
+    if not (token and chat):
+        raise PosterError("Telegram bot token / chat id missing")
+    api = f"https://api.telegram.org/bot{token}"
+    if video:
+        with open(video, "rb") as fh:
+            res = requests.post(f"{api}/sendVideo",
+                                data={"chat_id": chat, "caption": clamp(text, 1024)},
+                                files={"video": fh}, timeout=1800)
+    else:
+        res = requests.post(f"{api}/sendMessage",
+                            data={"chat_id": chat, "text": clamp(text, 4096)}, timeout=120)
+    if not res.ok:
+        raise PosterError("Telegram: " + res.text[:300])
+    return "ok"
 
 
-class NeonPanel(tk.Frame):
-    def __init__(self, parent, key, app, **kwargs):
-        super().__init__(parent, **kwargs)
-        self.app = app
-        self.i18n_key = key
-        self.configure(highlightthickness=1)
-        self.header = tk.Label(self, text=app._t(key), anchor="w",
-                               font=(app.font_family, 9, "bold"), padx=8, pady=3)
-        self.header.pack(fill="x", side="top")
-        self.body = tk.Frame(self)
-        self.body.pack(fill="both", expand=True, padx=6, pady=4)
-
-    def apply_theme(self, c):
-        self.configure(bg=c["panel"], highlightbackground=c["border"],
-                       highlightcolor=c["border"])
-        self.header.configure(bg=c["accent"], fg=c["bg"])
-        self.body.configure(bg=c["panel"])
+POSTERS = {
+    "facebook": post_facebook,
+    "bluesky": post_bluesky,
+    "mastodon": post_mastodon,
+    "linkedin": post_linkedin,
+    "x": post_x,
+    "threads": post_threads,
+    "telegram": post_telegram,
+}
 
 
-# ===========================================================================
-# MAIN APP
-# ===========================================================================
+# --------------------------------------------------------------------------
+# App
+# --------------------------------------------------------------------------
+
 class SocialSlapApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title(f"👑 SocialSlap v{VERSION} – Full Auto-Poster")
-        self.geometry("1480x940")
-        self.minsize(1180, 780)
+        self.title(f"{APP_NAME} v{APP_VERSION}")
+        self.geometry("1080x760")
+        self.minsize(940, 640)
 
-        self.font_family = "Helvetica"
-        self._detect_font()
+        self.cfg = Config(CONFIG_PATH)
+        self.cfg.load()
+        self.state = DailyState(DAILY_STATE_PATH)
 
-        self.cfg = load_json(CFG_FILE, {})
-        self.accounts = load_json(ACCOUNTS_FILE, {})
-        self.used = set(load_json(USED_FILE, []))
-        self.library = []
-        self._scan_library()
+        for d in (DATA_DIR, OUTPUT_DIR, self.download_dir, self.render_dir):
+            d.mkdir(parents=True, exist_ok=True)
 
-        self.current_theme = self.cfg.get("current_theme", DEFAULT_THEME)
-        if self.current_theme not in BADASS_THEMES:
-            self.current_theme = DEFAULT_THEME
+        seeds = (
+            (ACCOUNTS_PATH, {}),
+            (USED_VIDEOS_PATH, {}),
+            (DAILY_STATE_PATH, {"date": self.state.today, "counts": self.state.counts}),
+            (LOG_PATH, ""),
+        )
+        for path, payload in seeds:
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(
+                    payload if isinstance(payload, str) else json.dumps(payload, indent=2),
+                    "utf-8",
+                )
 
-        self.daily_state = DailyState()
-        self.session_stats = {"used_skipped": 0, "posted": 0, "failed": 0,
-                              "videos_seen": 0}
+        self.queue_files: list[Path] = []
+        self.url_map: dict[str, str] = {}
+        self.used_videos = self._load_json(USED_VIDEOS_PATH, {})
+        self.log_queue: queue.Queue = queue.Queue()
+        self.worker: threading.Thread | None = None
+        self.stop_flag = threading.Event()
 
-        self._closing = False
-        self._cfg_lock = threading.Lock()
-        self._rotation_lock = threading.Lock()
-        self._internet_lock = threading.Lock()
-        self._render_lock = threading.Lock()
-        self._in_flight_lock = threading.Lock()
-        self._meta_lock = threading.Lock()
-        self._in_flight = set()
-        self._media_busy = threading.Event()
-        self._cycle_busy = threading.Event()
-        self.stop_event = threading.Event()
-        self.scheduler_thread = None
-        self.scheduler_running = False
-        self._preview_job = None
-        self._title_pulse = 0.0
-        self._snapshot_job = None
-        self._daily_timer_job = None
-        self._i18n = []
-        self._i18n_tabs = []
-        self._provider_prev = None
-        self._working_invidious = None
-        self._working_piped = None
-        self._query_refresh_thread = None
-        self.video_meta = {}
-
-        self._build_vars()
-        self._configure_ttk_base()
         self._build_ui()
-        self._on_provider_change(force_defaults=True)
-        self._on_platform_change()
-        self.apply_badass_theme(self.current_theme)
-        self._update_rate_label()
-        self._refresh_accounts()
-        self._start_title_pulse()
-        self._schedule_snapshot()
-        self._start_daily_timer()
-        self._update_stats_ui()
-        self.status_var.set(self._t("status_ready"))
-        self._log("👑 SocialSlap v17.4 ready — two-token Bluesky + fresh launch queries.")
-        self._check_tooling()
-        self._start_query_refresher()
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self._refresh_queries_on_launch()
-        self._sync_topic_heading_state()
-        self._bind_video_source(self.video_path.get(), self.video_url.get())
+        self._load_config_into_ui()
+        self._pump_log()
 
-    # -----------------------------------------------------------------------
-    # TOOLING / FONT / THEME / I18N
-    # -----------------------------------------------------------------------
-    def _check_tooling(self):
-        if not self._has_ffmpeg():
-            self._log("❌ FFmpeg/ffprobe not found — sudo apt install ffmpeg")
-        else:
-            self._log(f"🔧 ffmpeg sync flag: {' '.join(ffmpeg_sync_args())}")
-        if not HAS_PIL:
-            self._log("❌ Pillow missing — pip install pillow")
-        if not requests:
-            self._log("❌ requests missing — pip install requests")
-        if not shutil.which("yt-dlp"):
-            self._log("⚠️ yt-dlp not found (direct Invidious/Piped still works)")
-        else:
-            try:
-                p = subprocess.run(["yt-dlp", "--version"], stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, timeout=10)
-                ver = (p.stdout or b"").decode(errors="ignore").strip()
-                self._log(f"🔧 yt-dlp {ver}")
-            except Exception:
-                pass
-        rt, _ = pick_js_runtime()
-        if rt:
-            self._log(f"🔧 JS runtime: {rt}")
-        self._log(f"🔔 Post ding: {'winsound' if HAS_WINSOUND else 'system player'}")
+    # ---- paths ----
 
-    def _detect_font(self):
-        for f in ("Segoe UI", "DejaVu Sans", "Helvetica Neue", "Arial"):
-            try:
-                tkfont.Font(family=f, size=9)
-                self.font_family = f
-                return
-            except Exception:
-                pass
+    @property
+    def download_dir(self) -> Path:
+        raw = self.cfg.get("behaviour", "download_dir", default="downloads")
+        p = Path(raw)
+        return p if p.is_absolute() else (DATA_DIR / p)
 
-    def theme(self):
-        return BADASS_THEMES.get(self.current_theme, BADASS_THEMES[DEFAULT_THEME])
+    @property
+    def render_dir(self) -> Path:
+        raw = self.cfg.get("behaviour", "output_dir", default="output")
+        p = Path(raw)
+        return p if p.is_absolute() else (DATA_DIR / p)
 
-    def _t(self, key, **kw):
-        lang = LANG_NAMES.get(self.language.get() if hasattr(self, "language")
-                              else "English", "en")
-        table = LANG_STRINGS.get(lang) or LANG_STRINGS["en"]
-        s = table.get(key) or LANG_STRINGS["en"].get(key) or key
-        if kw:
-            try:
-                s = s.format(**kw)
-            except Exception:
-                pass
-        return s
+    # ---- json helpers ----
 
-    def _has_ffmpeg(self):
-        return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
-
-    def _reg(self, widget, key):
-        self._i18n.append((widget, key))
-
-    def _retranslate(self):
-        for widget, key in self._i18n:
-            try:
-                widget.configure(text=self._t(key))
-            except Exception:
-                pass
-        for nb, tab, key in self._i18n_tabs:
-            try:
-                nb.tab(nb.index(tab), text=self._t(key))
-            except Exception:
-                pass
-        for p in getattr(self, "_themed_panels", []):
-            try:
-                p.header.configure(text=self._t(p.i18n_key))
-            except Exception:
-                pass
-
-    # -----------------------------------------------------------------------
-    # VARS
-    # -----------------------------------------------------------------------
-    def _build_vars(self):
-        c = self.cfg
-        self.language = tk.StringVar(value=c.get("language", "English"))
-        self.ai_mode_badge = tk.StringVar(value="🧠 AI")
-        self.status_var = tk.StringVar(value="")
-        self.activity_var = tk.StringVar(value="Idle")
-        self.active_platform = tk.StringVar(value=c.get("active_platform", "Bluesky"))
-
-        default_prov = c.get("ai_provider", "Ollama (native)")
-        self.provider = tk.StringVar(value=default_prov)
-        self.base_url = tk.StringVar(value=c.get(
-            "ai_base_url", AI_DEFAULT_BASE.get(default_prov, "http://127.0.0.1:11434")))
-        self.api_key = tk.StringVar(value=c.get("ai_api_key", ""))
-        self.ai_model = tk.StringVar(value=c.get("ai_model", "llama3.1"))
-
-        self.topic = tk.StringVar(value=c.get("topic", ""))
-        self.video_heading = tk.StringVar(value=c.get("video_heading", ""))
-        self.use_topic = tk.BooleanVar(value=bool(c.get("use_topic", True)))
-        self.use_heading = tk.BooleanVar(value=bool(c.get("use_heading", True)))
-        self.match_video_text = tk.BooleanVar(
-            value=bool(c.get("match_video_text", True)))
-        self.burn_overlay = tk.BooleanVar(value=bool(c.get("overlay_text", True)))
-        self.hashtag_count = tk.IntVar(value=int(c.get("hashtag_count", 5)))
-        self.video_target = tk.StringVar(value=c.get("video_target", DEFAULT_TARGET))
-        self.custom_target = tk.StringVar(value=c.get("custom_target", ""))
-        self.orientation = tk.StringVar(value=c.get("video_orientation", ORIENTATIONS[0]))
-        self.posts_per_hour = tk.IntVar(value=int(c.get("posts_per_hour", 4)))
-        self.news_url = tk.StringVar(value=c.get("news_article_url", ""))
-        self.video_url = tk.StringVar(value=c.get("video_source_url", ""))
-        self.video_path = tk.StringVar(value=c.get("video_path", ""))
-        self.manual_query = tk.StringVar(value="")
-        self.account_name = tk.StringVar(value="Last Session")
-        self.sched_text = tk.StringVar(value="")
-        self.used_label = tk.StringVar(value="")
-        self.stats_var = tk.StringVar(value="")
-
-        self.current_video_id = None
-        self.url_video_path = None
-
-        self.inc_video_url = tk.BooleanVar(value=c.get("include_video_url", True))
-        self.inc_news_url = tk.BooleanVar(value=c.get("include_news_url", True))
-        self.auto_hashtags = tk.BooleanVar(value=c.get("auto_ai_hashtags", True))
-        self.auto_recreate = tk.BooleanVar(value=c.get("auto_recreate_fetched", True))
-        self.verify_posts = tk.BooleanVar(value=c.get("verify_posts", True))
-        self.retry_fail = tk.BooleanVar(value=c.get("retry_on_fail", True))
-        self.rotate_queries = tk.BooleanVar(value=c.get("auto_rotate_queries", True))
-        self.force_render = tk.BooleanVar(value=False)
-        self.auto_refresh_queries = tk.BooleanVar(
-            value=bool(c.get("auto_refresh_queries", True)))
-        self.multipost_accounts = tk.BooleanVar(
-            value=bool(c.get("multipost_accounts", False)))
-
-        self.cred_vars = {}
-        for plat, fields in PLATFORM_CREDS.items():
-            self.cred_vars[plat] = {k: tk.StringVar(value=c.get(k, "")) for k, _ in fields}
-
-        self.daily_limit_vars = {}
-        for plat in PLATFORMS:
-            self.daily_limit_vars[plat] = tk.StringVar(
-                value=str(self.daily_state.get_limit(plat)))
-
-        self._update_used_count_ui()
-
-    def _resolve_target(self):
+    @staticmethod
+    def _load_json(path: Path, default):
         try:
-            custom = self.custom_target.get().strip()
-            if custom:
-                v = int(custom)
-                if 5 <= v <= 600:
-                    return str(v)
+            return json.loads(path.read_text("utf-8"))
         except Exception:
-            pass
+            return default
+
+    def _save_json(self, path: Path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2), "utf-8")
+
+    # ---- logging ----
+
+    def log(self, msg: str):
+        line = f"[{now_stamp()}] {msg}"
+        self.log_queue.put(line)
         try:
-            t = self.video_target.get().strip()
-            if t == "Auto":
-                return "Auto"
-            if t:
-                return t
-        except Exception:
-            pass
-        return DEFAULT_TARGET
-
-    def _get_cfg(self):
-        with self._cfg_lock:
-            cfg = dict(self.cfg)
-            cfg.update({
-                "language": self.language.get(),
-                "ai_provider": self.provider.get(),
-                "ai_base_url": norm_base(self.base_url.get()),
-                "ai_api_key": self.api_key.get().strip(),
-                "ai_model": self.ai_model.get().strip(),
-                "topic": self.topic.get().strip(),
-                "video_heading": self.video_heading.get().strip(),
-                "use_topic": bool(self.use_topic.get()),
-                "use_heading": bool(self.use_heading.get()),
-                "match_video_text": bool(self.match_video_text.get()),
-                "overlay_text": bool(self.burn_overlay.get()),
-                "hashtag_count": int(self.hashtag_count.get()),
-                "video_target": self._resolve_target(),
-                "custom_target": self.custom_target.get().strip(),
-                "video_orientation": self.orientation.get(),
-                "posts_per_hour": max(1, int(self.posts_per_hour.get())),
-                "news_article_url": self.news_url.get().strip(),
-                "video_source_url": self.video_url.get().strip(),
-                "video_path": self.video_path.get(),
-                "active_platform": self.active_platform.get(),
-                "include_video_url": bool(self.inc_video_url.get()),
-                "include_news_url": bool(self.inc_news_url.get()),
-                "auto_ai_hashtags": bool(self.auto_hashtags.get()),
-                "auto_recreate_fetched": bool(self.auto_recreate.get()),
-                "verify_posts": bool(self.verify_posts.get()),
-                "retry_on_fail": bool(self.retry_fail.get()),
-                "auto_rotate_queries": bool(self.rotate_queries.get()),
-                "force_render": bool(self.force_render.get()),
-                "auto_refresh_queries": bool(self.auto_refresh_queries.get()),
-                "multipost_accounts": bool(self.multipost_accounts.get()),
-                "current_theme": self.current_theme,
-            })
-            for plat, store in self.cred_vars.items():
-                for k, v in store.items():
-                    cfg[k] = v.get().strip()
-            try:
-                cfg["search_queries"] = self._queries()
-            except Exception:
-                pass
-            return cfg
-
-    def _apply_cfg_to_ui(self, data):
-        if not isinstance(data, dict):
-            return
-        self.language.set(data.get("language", "English"))
-        self.active_platform.set(data.get("active_platform", "Bluesky"))
-        prov = data.get("ai_provider", "Ollama (native)")
-        self.provider.set(prov)
-        self.base_url.set(data.get("ai_base_url", AI_DEFAULT_BASE.get(prov, "")))
-        self.api_key.set(data.get("ai_api_key", ""))
-        self.ai_model.set(data.get("ai_model", "llama3.1"))
-        self.topic.set(data.get("topic", ""))
-        self.video_heading.set(data.get("video_heading", ""))
-        self.use_topic.set(bool(data.get("use_topic", True)))
-        self.use_heading.set(bool(data.get("use_heading", True)))
-        self.match_video_text.set(bool(data.get("match_video_text", True)))
-        self.burn_overlay.set(bool(data.get("overlay_text", True)))
-        self.hashtag_count.set(int(data.get("hashtag_count", 5)))
-        self.video_target.set(data.get("video_target", DEFAULT_TARGET))
-        self.custom_target.set(data.get("custom_target", ""))
-        self.orientation.set(data.get("video_orientation", ORIENTATIONS[0]))
-        self.posts_per_hour.set(max(1, int(data.get("posts_per_hour", 4))))
-        self.news_url.set(data.get("news_article_url", ""))
-        self.video_path.set(data.get("video_path", ""))
-        self.video_url.set(data.get("video_source_url", ""))
-
-        self.inc_video_url.set(bool(data.get("include_video_url", True)))
-        self.inc_news_url.set(bool(data.get("include_news_url", True)))
-        self.auto_hashtags.set(bool(data.get("auto_ai_hashtags", True)))
-        self.auto_recreate.set(bool(data.get("auto_recreate_fetched", True)))
-        self.verify_posts.set(bool(data.get("verify_posts", True)))
-        self.retry_fail.set(bool(data.get("retry_on_fail", True)))
-        self.rotate_queries.set(bool(data.get("auto_rotate_queries", True)))
-        self.force_render.set(bool(data.get("force_render", False)))
-        self.auto_refresh_queries.set(bool(data.get("auto_refresh_queries", True)))
-        self.multipost_accounts.set(bool(data.get("multipost_accounts", False)))
-
-        for plat, fields in PLATFORM_CREDS.items():
-            for key, _ in fields:
-                val = data.get(key, "")
-                if key in self.cred_vars[plat]:
-                    self.cred_vars[plat][key].set(val)
-
-        qs = data.get("search_queries") or _pick_fresh_queries(6)
-        try:
-            self.queries_text.delete("1.0", "end")
-            self.queries_text.insert("1.0", "\n".join(qs))
+            with open(LOG_PATH, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
         except Exception:
             pass
 
-        models = AI_MODELS.get(prov, ["default"])
+    def _pump_log(self):
         try:
-            self.model_box.configure(values=models)
-        except Exception:
+            while True:
+                line = self.log_queue.get_nowait()
+                self.txt_log.configure(state="normal")
+                self.txt_log.insert("end", line + "\n")
+                self.txt_log.see("end")
+                self.txt_log.configure(state="disabled")
+        except queue.Empty:
             pass
-        self._provider_prev = prov
-        self._on_provider_change(force_defaults=False)
-        self._on_platform_change()
-        self._update_rate_label()
-        self._sync_topic_heading_state()
-        self._bind_video_source(self.video_path.get(), self.video_url.get())
-        theme = data.get("current_theme", DEFAULT_THEME)
-        if theme in BADASS_THEMES:
-            self.apply_badass_theme(theme)
-
-    def _queries(self):
-        try:
-            raw = self.queries_text.get("1.0", "end").strip()
-            qs = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-            return qs or _pick_fresh_queries(6)
-        except Exception:
-            return _pick_fresh_queries(6)
-
-    def _snapshot_cfg(self):
-        self.cfg = self._get_cfg()
-        save_json(CFG_FILE, self.cfg)
-
-    def _schedule_snapshot(self):
-        if self._closing:
-            return
-        self._snapshot_job = self.after(5000, self._schedule_snapshot)
-        try:
-            self._snapshot_cfg()
-        except Exception:
-            pass
-
-    def _configure_ttk_base(self):
-        self.style = ttk.Style(self)
-        try:
-            self.style.theme_use("clam")
-        except Exception:
-            pass
-
-    def apply_badass_theme(self, name):
-        c = BADASS_THEMES.get(name, BADASS_THEMES[DEFAULT_THEME])
-        self.current_theme = name
-        self.configure(bg=c["bg"])
-
-        for w in ("TCombobox", "TEntry", "TSpinbox"):
-            self.style.configure(w, fieldbackground=c["input_bg"],
-                                 background=c["input_bg"], foreground=c["input_fg"],
-                                 insertcolor=c["accent"], arrowcolor=c["accent"],
-                                 bordercolor=c["border"], selectbackground=c["select"],
-                                 selectforeground=c["bg"], padding=2)
-            self.style.map(w,
-                           fieldbackground=[("disabled", c["panel"]),
-                                            ("readonly", c["input_bg"]),
-                                            ("!disabled", c["input_bg"])],
-                           foreground=[("disabled", c["muted"]),
-                                       ("!disabled", c["input_fg"])])
-        self.style.configure("TNotebook", background=c["bg"], borderwidth=0)
-        self.style.configure("TNotebook.Tab", background=c["card"], foreground=c["muted"],
-                             padding=(10, 5), borderwidth=0)
-        self.style.map("TNotebook.Tab",
-                       background=[("selected", c["panel"])],
-                       foreground=[("selected", c["accent"])])
-        self.style.configure("TFrame", background=c["bg"])
-        self.style.configure("TLabel", background=c["panel"], foreground=c["fg"])
-        self.style.configure("TCheckbutton", background=c["panel"], foreground=c["fg"])
-        self.style.map("TCheckbutton",
-                       background=[("active", c["panel"])],
-                       foreground=[("active", c["accent"])])
-        self.style.configure("TProgressbar", background=c["accent"], troughcolor=c["bg"])
-        self.style.configure("Vertical.TScrollbar", background=c["card"],
-                             troughcolor=c["bg"], arrowcolor=c["accent"])
-
-        for p in getattr(self, "_themed_panels", []):
-            p.apply_theme(c)
-        for w, kind in getattr(self, "_themed_tk", []):
-            try:
-                if kind == "text":
-                    w.configure(bg=c["input_bg"], fg=c["input_fg"],
-                                insertbackground=c["accent"],
-                                selectbackground=c["select"], selectforeground=c["bg"],
-                                highlightbackground=c["border"], highlightcolor=c["accent"])
-                elif kind == "label":
-                    w.configure(bg=c["panel"], fg=c["fg"])
-                elif kind == "muted":
-                    w.configure(bg=c["panel"], fg=c["muted"])
-                elif kind == "logo":
-                    w.configure(bg=c["bg"], fg=c["accent"])
-                elif kind == "frame":
-                    w.configure(bg=c["panel"])
-                elif kind == "bgframe":
-                    w.configure(bg=c["bg"])
-                elif kind == "canvas":
-                    w.configure(bg=c["bg"])
-                elif kind == "button":
-                    w.configure(bg=c["card"], fg=c["fg"], activebackground=c["accent"],
-                                activeforeground=c["bg"], highlightbackground=c["border"])
-            except Exception:
-                pass
-        for name_, btn in getattr(self, "theme_buttons", {}).items():
-            pal = BADASS_THEMES[name_]
-            try:
-                btn.configure(bg=pal["panel"], fg=pal["accent"],
-                              highlightbackground=pal["border"])
-            except Exception:
-                pass
-        try:
-            self.bg_canvas._rebuild()
-        except Exception:
-            pass
-        self._snapshot_cfg()
-
-    # -----------------------------------------------------------------------
-    # LOGGING / STATUS / STATS
-    # -----------------------------------------------------------------------
-    def _log(self, msg):
-        stamp = datetime.now().strftime("%H:%M:%S")
-        line = f"[{stamp}] {msg}\n"
-
-        def write():
-            if self._closing:
-                return
-            try:
-                self.log_text.configure(state="normal")
-                self.log_text.insert("end", line)
-                self.log_text.see("end")
-                self.log_text.configure(state="disabled")
-            except Exception:
-                pass
-        try:
-            self.after(0, write)
-        except Exception:
-            pass
-
-    def _set_activity(self, text):
-        stamp = datetime.now().strftime("%H:%M:%S")
-        line = f"[{stamp}] {text}\n"
-
-        def apply():
-            if self._closing:
-                return
-            try:
-                self.activity_var.set(text)
-            except Exception:
-                pass
-            try:
-                self.feed_text.configure(state="normal")
-                self.feed_text.insert("end", line)
-                self.feed_text.see("end")
-                self.feed_text.configure(state="disabled")
-            except Exception:
-                pass
-        try:
-            self.after(0, apply)
-        except Exception:
-            pass
-
-    def _set_status(self, text):
-        try:
-            self.after(0, lambda: self.status_var.set(text))
-        except Exception:
-            pass
-
-    def _start_title_pulse(self):
-        if self._closing:
-            return
-        c = self.theme()
-        self._title_pulse = (self._title_pulse + 0.06) % (math.pi * 2)
-        col = hex_mix(c["accent"], c["accent2"],
-                      0.5 + 0.5 * math.sin(self._title_pulse))
-        try:
-            self.title_label.configure(fg=col)
-        except Exception:
-            pass
-        self.after(90, self._start_title_pulse)
-
-    def _update_rate_label(self, _value=None):
-        try:
-            n = max(1, int(self.posts_per_hour.get()))
-            self.rate_label.configure(text=f"⏱️ ~{3600 / n / 60:.1f}m apart")
-        except Exception:
-            pass
-
-    def _update_used_count_ui(self):
-        def apply():
-            try:
-                self.used_label.set(f"{len(self.used)} used")
-            except Exception:
-                pass
-        try:
-            self.after(0, apply)
-        except Exception:
-            pass
-
-    def _update_stats_ui(self):
-        try:
-            vid_count = sum(1 for u in self.used if str(u).startswith("vid:"))
-            path_count = sum(1 for u in self.used
-                             if not str(u).startswith(("md5:", "vid:")))
-            text = (f"📊 Used videos: {vid_count} YouTube IDs · {path_count} files · "
-                    f"⏭️ Skipped duplicates: {self.session_stats['used_skipped']} · "
-                    f"✅ Posted: {self.session_stats['posted']} · "
-                    f"❌ Failed: {self.session_stats['failed']}")
-            self.stats_var.set(text)
-            try:
-                self.stats_label.configure(text=text)
-            except Exception:
-                pass
-        except Exception:
-            pass
-
-    def _note_duplicate_skip(self, what=""):
-        self.session_stats["used_skipped"] += 1
-        self._update_stats_ui()
-        if what:
-            self._log(f"   ⏭️ Duplicate skipped: {what}")
-
-    def _set_sched_progress(self, pct, text):
-        def apply():
-            try:
-                self.sched_progress["value"] = pct
-                self.sched_text.set(text)
-            except Exception:
-                pass
-        try:
-            self.after(0, apply)
-        except Exception:
-            pass
-
-    # -----------------------------------------------------------------------
-    # POST DING
-    # -----------------------------------------------------------------------
-    def _post_ding(self):
-        """Ring on the UI thread and play an audible alert off-thread."""
-        try:
-            self.after(0, self._ui_bell)
-        except Exception:
-            pass
-        try:
-            threading.Thread(target=play_ding, daemon=True).start()
-        except Exception:
-            play_ding()
+        self.after(150, self._pump_log)
 
     def _ui_bell(self):
         try:
@@ -1433,4266 +1050,497 @@ class SocialSlapApp(tk.Tk):
         except Exception:
             pass
 
-    # -----------------------------------------------------------------------
-    # VIDEO SELECTION / URL BINDING
-    # -----------------------------------------------------------------------
-    def _bind_video_source(self, path, url=None):
-        """Bind the URL record to this specific file. Stale URLs are dropped."""
-        path = path or ""
-        vid = extract_youtube_id(url or "") or youtube_id_from_path(path)
-        self.current_video_id = vid
-        self.url_video_path = path if path else None
-        if not path:
+    def _post_ding(self):
+        if not self.cfg.get("behaviour", "play_ding", default=True):
             return
-        if vid:
-            canonical = f"https://www.youtube.com/watch?v={vid}"
-            if self.video_url.get().strip() != canonical:
-                self.video_url.set(canonical)
-        elif url:
-            self.video_url.set(url)
-        else:
-            self.video_url.set("")
+        play_ding(self._ui_bell, mute=bool(self.cfg.get("behaviour", "mute_ding", default=False)))
 
-    def _set_current_video(self, path, url=None):
-        self.video_path.set(path or "")
-        self._bind_video_source(path, url)
-        self._snapshot_cfg()
+    # ---- UI ----
 
-    def _apply_video_selection(self, path, url=None):
-        def apply():
-            if self._closing:
-                return
-            self._set_current_video(path, url)
-        try:
-            self.after(0, apply)
-        except Exception:
-            pass
-
-    def _resolve_video_url(self, path):
-        """The URL of the clip actually being posted."""
-        vid = self.current_video_id or youtube_id_from_path(path)
-        if vid:
-            return f"https://www.youtube.com/watch?v={vid}"
-        if path and self.url_video_path == path:
-            return self.video_url.get().strip()
-        return ""
-
-    # -----------------------------------------------------------------------
-    # TOPIC / HEADING GATING
-    # -----------------------------------------------------------------------
-    def _sync_topic_heading_state(self):
-        pairs = ((getattr(self, "topic_entry", None), self.use_topic.get()),
-                 (getattr(self, "heading_entry", None), self.use_heading.get()))
-        for widget, enabled in pairs:
-            if widget is None:
-                continue
-            try:
-                widget.configure(state="normal" if enabled else "disabled")
-            except Exception:
-                pass
-        try:
-            self.bg_topic_btn.configure(
-                state="normal" if self.use_topic.get() else "disabled")
-        except Exception:
-            pass
-
-    def _on_use_toggle(self):
-        self._sync_topic_heading_state()
-        self._snapshot_cfg()
-
-    def _overlay_text(self, path=None):
-        """Text burned into the reel band. Empty string means no overlay."""
-        if not self.burn_overlay.get():
-            return ""
-        if self.use_heading.get():
-            h = self.video_heading.get().strip()
-            if h:
-                return h
-        if self.use_topic.get():
-            t = self.topic.get().strip()
-            if t:
-                return t
-        if self.match_video_text.get():
-            meta = self._video_meta(path) if path else (self.video_meta or {})
-            t = self._clean_title(meta.get("title") or "")
-            if t:
-                return clip_text(t, 80)
-        return "Viral Reel"
-
-    # -----------------------------------------------------------------------
-    # VIDEO CONTENT  (title / description / transcript grounding)
-    # -----------------------------------------------------------------------
-    def _clean_title(self, text):
-        t = text or ""
-        t = re.sub(r"\((?:[^()]*)\)", " ", t)
-        t = re.sub(r"\[[^\]]*\]", " ", t)
-        t = re.sub(r"[#@][\w-]+", " ", t)
-        t = re.sub(r"https?://\S+", " ", t)
-        for junk in ("official music video", "official video", "official audio",
-                     "lyric video", "lyrics", "full video", "full hd", "hd", "4k",
-                     "8k", "official", "video", "audio", "m/v", "mv"):
-            t = re.sub(rf"\b{re.escape(junk)}\b", " ", t, flags=re.I)
-        t = re.sub(r"[^\w\s'&:,\-\.]", " ", t)
-        t = re.sub(r"\s+", " ", t).strip(" -–|·.,")
-        return t[:120]
-
-    def _clean_description(self, text, limit=320):
-        t = re.sub(r"https?://\S+", " ", text or "")
-        t = re.sub(r"[#@][\w-]+", " ", t)
-        t = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", " ", t)
-        t = re.sub(r"\s+", " ", t).strip()
-        keep = []
-        for sentence in re.split(r"(?<=[\.\!\?])\s+", t):
-            s = sentence.strip()
-            if len(s) < 25:
-                continue
-            low = s.lower()
-            if any(low.startswith(p) for p in DESC_NOISE_PREFIXES):
-                continue
-            keep.append(s)
-            if len(" ".join(keep)) >= limit:
-                break
-        out = " ".join(keep).strip() or t
-        return clip_text(out, limit)
-
-    def _clean_transcript(self, raw, limit=TRANSCRIPT_MAX_CHARS):
-        """Strip VTT/SRT framing and rolling-caption duplicates."""
-        lines, seen, total = [], set(), 0
-        for line in (raw or "").splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            upper = s.upper()
-            if upper.startswith(("WEBVTT", "KIND:", "LANGUAGE:", "NOTE", "STYLE")):
-                continue
-            if "-->" in s or re.fullmatch(r"\d+", s):
-                continue
-            s = re.sub(r"<[^>]+>", "", s)
-            s = re.sub(r"\{[^}]*\}", "", s)
-            s = re.sub(r"\[[^\]]*\]", "", s)
-            s = re.sub(r"&[a-z]+;", " ", s)
-            s = re.sub(r"\s+", " ", s).strip()
-            if len(s) < 3:
-                continue
-            key = s.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            lines.append(s)
-            total += len(s) + 1
-            if total >= limit:
-                break
-        return clip_text(" ".join(lines), limit)
-
-    def _meta_key_for(self, path, vid=None):
-        if vid:
-            return vid
-        if path:
-            got = youtube_id_from_path(path)
-            if got:
-                return got
-        if self.video_url.get():
-            got = extract_youtube_id(self.video_url.get())
-            if got:
-                return got
-        return path or ""
-
-    def _meta_cache_path(self, key):
-        safe = re.sub(r"[^\w-]", "_", key)[:60]
-        return CACHE_DIR / f"meta_{safe}.json"
-
-    def _load_meta_cache(self, key):
-        data = load_json(self._meta_cache_path(key), None)
-        return data if isinstance(data, dict) else None
-
-    def _save_meta_cache(self, key, data):
-        save_json(self._meta_cache_path(key), data)
-
-    def _meta_from_html(self, html_text):
-        """Pull title/description/keywords out of meta tags, whichever order."""
-        out = {}
-        for tag in re.findall(r"<meta\b[^>]*>", html_text or "", re.I):
-            attrs = {}
-            for k, v in re.findall(r"([\w:-]+)\s*=\s*[\"']([^\"']*)[\"']", tag):
-                attrs[k.lower()] = v
-            name = (attrs.get("property") or attrs.get("name") or "").lower()
-            content = attrs.get("content") or ""
-            if not content:
-                continue
-            if name in ("og:title", "twitter:title", "title") and "title" not in out:
-                out["title"] = htmllib.unescape(content)
-            elif name in ("og:description", "twitter:description",
-                          "description") and "description" not in out:
-                out["description"] = htmllib.unescape(content)
-            elif name in ("keywords", "video:tag") and "keywords" not in out:
-                out["keywords"] = htmllib.unescape(content)
-        return out
-
-    def _fetch_video_page_meta(self, vid):
-        """oEmbed + watch page. Works without any API instance."""
-        out = {}
-        if not requests:
-            return out
-        watch = f"https://www.youtube.com/watch?v={vid}"
-        ua = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-              "(KHTML, like Gecko) Chrome/122.0 Safari/537.36")
-
-        try:
-            r = requests.get("https://www.youtube.com/oembed",
-                             params={"url": watch, "format": "json"},
-                             headers={"User-Agent": ua}, timeout=(5, 10))
-            if r.status_code == 200:
-                d = r.json()
-                if d.get("title"):
-                    out["title"] = d["title"]
-                if d.get("author_name"):
-                    out["channel"] = d["author_name"]
-        except Exception:
-            pass
-
-        try:
-            r = requests.get(watch, headers={"User-Agent": ua,
-                                             "Accept-Language": "en-US,en;q=0.9"},
-                             timeout=(6, 15))
-            if r.status_code == 200:
-                page = r.text[:600000]
-                scraped = self._meta_from_html(page)
-                if scraped.get("title") and not out.get("title"):
-                    out["title"] = scraped["title"]
-                if scraped.get("description") and not out.get("description"):
-                    out["description"] = scraped["description"]
-                if scraped.get("keywords"):
-                    out["tags"] = [t.strip() for t in scraped["keywords"].split(",")
-                                   if t.strip()][:20]
-                if not out.get("description"):
-                    m = re.search(r'"shortDescription":"(.*?)","isCrawlable"', page)
-                    if m:
-                        try:
-                            out["description"] = json.loads(f'"{m.group(1)}"')
-                        except Exception:
-                            pass
-                if not out.get("title"):
-                    m = re.search(r"<title[^>]*>(.*?)</title>", page, re.I | re.S)
-                    if m:
-                        out["title"] = htmllib.unescape(
-                            re.sub(r"\s*-\s*YouTube\s*$", "", m.group(1).strip()))
-        except Exception:
-            pass
-        return out
-
-    def _fetch_video_transcript(self, vid):
-        """Caption track via Invidious, then yt-dlp auto-subs."""
-        if requests:
-            bases = ([self._working_invidious] if self._working_invidious else []) \
-                + INVIDIOUS_INSTANCES
-            for base in bases:
-                try:
-                    r = requests.get(f"{base}/api/v1/captions/{vid}", timeout=(5, 10))
-                    if r.status_code >= 300:
-                        continue
-                    tracks = (r.json() or {}).get("captions") or []
-                    if not tracks:
-                        continue
-                    track = next((t for t in tracks
-                                  if str(t.get("language_code", "")).lower()
-                                  .startswith("en")), tracks[0])
-                    url = track.get("url") or ""
-                    if not url:
-                        continue
-                    if url.startswith("/"):
-                        url = base + url
-                    r2 = requests.get(url, timeout=(5, 15))
-                    if r2.status_code >= 300:
-                        continue
-                    text = self._clean_transcript(r2.text)
-                    if text:
-                        self._working_invidious = base
-                        return text
-                except Exception:
-                    continue
-
-        if shutil.which("yt-dlp"):
-            try:
-                tpl = str(CACHE_DIR / f"cap_{vid}.%(ext)s")
-                for old in CACHE_DIR.glob(f"cap_{vid}*"):
-                    try:
-                        old.unlink()
-                    except Exception:
-                        pass
-                cmd = ["yt-dlp", "--no-warnings", "--skip-download",
-                       "--write-auto-subs", "--write-subs",
-                       "--sub-langs", "en.*,en,en-US", "--sub-format", "vtt",
-                       "--socket-timeout", "8", "-o", tpl,
-                       f"https://www.youtube.com/watch?v={vid}"]
-                subprocess.run(cmd, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, timeout=45)
-                files = sorted(CACHE_DIR.glob(f"cap_{vid}*.vtt"))
-                if files:
-                    text = self._clean_transcript(
-                        files[0].read_text(errors="ignore"))
-                    for f in files:
-                        try:
-                            f.unlink()
-                        except Exception:
-                            pass
-                    if text:
-                        return text
-            except Exception:
-                pass
-        return ""
-
-    def _fetch_video_meta(self, vid):
-        meta = {}
-        if requests:
-            bases = ([self._working_invidious] if self._working_invidious else []) \
-                + INVIDIOUS_INSTANCES
-            for base in bases:
-                try:
-                    r = requests.get(f"{base}/api/v1/videos/{vid}", timeout=(5, 10))
-                    if r.status_code >= 300:
-                        continue
-                    d = r.json()
-                    if not isinstance(d, dict):
-                        continue
-                    meta = {
-                        "title": d.get("title") or "",
-                        "description": d.get("description") or "",
-                        "channel": d.get("author") or "",
-                        "category": d.get("genre") or "",
-                        "tags": [t for t in (d.get("keywords") or []) if t][:20],
-                    }
-                    if meta["title"]:
-                        break
-                except Exception:
-                    continue
-
-            if not meta.get("title"):
-                bases = ([self._working_piped] if self._working_piped else []) \
-                    + PIPED_INSTANCES
-                for base in bases:
-                    try:
-                        r = requests.get(f"{base}/streams/{vid}", timeout=(5, 10))
-                        if r.status_code >= 300:
-                            continue
-                        d = r.json()
-                        if not isinstance(d, dict):
-                            continue
-                        meta = {
-                            "title": d.get("title") or "",
-                            "description": strip_html(d.get("description") or ""),
-                            "channel": d.get("uploader") or "",
-                            "category": d.get("category") or "",
-                            "tags": [t for t in (d.get("tags") or []) if t][:20],
-                        }
-                        if meta["title"]:
-                            break
-                    except Exception:
-                        continue
-
-        if not meta.get("title"):
-            page = self._fetch_video_page_meta(vid)
-            if page:
-                meta = {
-                    "title": page.get("title") or "",
-                    "description": page.get("description") or "",
-                    "channel": page.get("channel") or "",
-                    "category": "",
-                    "tags": page.get("tags") or [],
-                }
-
-        if not meta.get("title") and shutil.which("yt-dlp"):
-            try:
-                cmd = ["yt-dlp", "--no-warnings", "--no-playlist", "--skip-download",
-                       "--socket-timeout", "8", "--dump-single-json",
-                       f"https://www.youtube.com/watch?v={vid}"]
-                p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   timeout=30)
-                if p.returncode == 0:
-                    d = json.loads((p.stdout or b"{}").decode(errors="ignore") or "{}")
-                    meta = {
-                        "title": d.get("title") or "",
-                        "description": d.get("description") or "",
-                        "channel": d.get("uploader") or "",
-                        "category": (d.get("categories") or [""])[0],
-                        "tags": [t for t in (d.get("tags") or []) if t][:20],
-                    }
-            except Exception:
-                pass
-
-        if meta.get("title") or meta.get("description"):
-            transcript = self._fetch_video_transcript(vid)
-            if transcript:
-                meta["transcript"] = transcript
-        return meta
-
-    def _video_meta(self, path=None, vid=None, force=False):
-        """
-        Resolve context for this clip. Derives the id itself and fetches when
-        the cache is empty, so callers can pass a path alone.
-        """
-        key = self._meta_key_for(path, vid)
-        if not key:
-            return {}
-        vid = vid or (key if looks_like_video_id(key) else None)
-
-        with self._meta_lock:
-            if not force and self.video_meta.get("_key") == key:
-                return self.video_meta
-
-        data = {} if force else dict(self._load_meta_cache(key) or {})
-
-        if vid and (force or not data.get("title")):
-            self._set_activity("🏷 Reading what the video is about…")
-            fetched = self._fetch_video_meta(vid)
-            for k, v in fetched.items():
-                if v and not data.get(k):
-                    data[k] = v
-            if data.get("title") or data.get("description") or data.get("transcript"):
-                self._save_meta_cache(key, data)
-                self._log(f"🏷 Video context: "
-                          f"{clip_text(self._clean_title(data.get('title')), 70)}"
-                          f"{' + transcript' if data.get('transcript') else ''}")
-
-        if vid and not data.get("transcript") and data.get("title"):
-            tr = self._fetch_video_transcript(vid)
-            if tr:
-                data["transcript"] = tr
-                self._save_meta_cache(key, data)
-                self._log("🏷 Transcript added.")
-
-        data["_key"] = key
-        data["title"] = self._clean_title(data.get("title") or "")
-        data["description"] = self._clean_description(data.get("description") or "")
-        if data.get("transcript"):
-            data["transcript"] = self._clean_transcript(data["transcript"])
-        with self._meta_lock:
-            self.video_meta = data
-
-        if not data["title"] and not data["description"] and not data.get("transcript"):
-            self._log("   ⚠️ No readable video context — caption will be generic.")
-        return data
-
-    def _prefetch_meta(self, vid, path):
-        def worker():
-            try:
-                key = self._meta_key_for(path, vid)
-                cached = self._load_meta_cache(key)
-                if cached and cached.get("title"):
-                    with self._meta_lock:
-                        self.video_meta = dict(cached, _key=key)
-                    return
-                self._video_meta(path, vid)
-            except Exception:
-                pass
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _topic_from_meta(self, meta):
-        title = self._clean_title(meta.get("title") or "")
-        if title:
-            return " ".join(title.split()[:12])
-        transcript = meta.get("transcript") or ""
-        if transcript:
-            words = [w for w in re.findall(r"[A-Za-z]{4,}", transcript)
-                     if w.lower() not in STOPWORDS]
-            if words:
-                return " ".join(words[:8])
-        return ""
-
-    def _caption_from_meta(self, meta, cue="", heading=""):
-        title = self._clean_title(meta.get("title") or "") or cue
-        desc = self._clean_description(meta.get("description") or "")
-        if not desc and meta.get("transcript"):
-            desc = clip_text(self._clean_transcript(meta["transcript"], 220), 220)
-        parts = []
-        if title and title.lower() != (heading or "").lower():
-            parts.append(title.rstrip(".") + ".")
-        if desc:
-            parts.append(desc)
-        if not parts and title:
-            parts.append(title.rstrip(".") + ".")
-        return " ".join(p for p in parts if p).strip()
-
-    def _tags_from_meta(self, meta, count):
-        out, seen = [], set()
-
-        def add(raw):
-            tag = re.sub(r"[^\w]", "", (raw or "").lower())
-            if len(tag) < 3 or len(tag) > 24 or tag in seen or tag in STOPWORDS:
-                return
-            seen.add(tag)
-            out.append("#" + tag)
-
-        for t in meta.get("tags") or []:
-            add(t)
-            if len(out) >= count:
-                return out[:count]
-        add(meta.get("category") or "")
-        for word in re.findall(r"[A-Za-z]{5,}", meta.get("title") or ""):
-            add(word)
-            if len(out) >= count:
-                break
-        if len(out) < count and meta.get("transcript"):
-            for word in re.findall(r"[A-Za-z]{6,}", meta["transcript"]):
-                add(word)
-                if len(out) >= count:
-                    break
-        return out[:count]
-
-    def _meta_haystack(self, meta):
-        return " ".join([
-            meta.get("title") or "", meta.get("description") or "",
-            meta.get("category") or "", " ".join(meta.get("tags") or []),
-            meta.get("transcript") or "",
-            self.topic.get(), self.video_heading.get(),
-        ]).lower()
-
-    def _context_depth(self, meta):
-        depth = 0
-        if meta.get("title"):
-            depth += 1
-        if meta.get("description"):
-            depth += 1
-        if meta.get("transcript"):
-            depth += 1
-        return depth
-
-    def _matches_video(self, text, meta, need=2):
-        if not text or not meta:
-            return True
-        hay = self._meta_haystack(meta)
-        if not hay.strip():
-            return True
-        need = max(1, min(need, self._context_depth(meta)))
-        words = {w for w in re.findall(r"[a-z]{4,}", text.lower())
-                 if w not in STOPWORDS}
-        return sum(1 for w in words if w in hay) >= need
-
-    def _heading_from_caption(self, caption, meta, cue="", cfg=None):
-        title = self._clean_title(meta.get("title") or "")
-        if title:
-            return title
-        first = re.split(r"(?<=[\.\!\?])\s+", (caption or "").strip())
-        first = self._clean_title(first[0]) if first else ""
-        if first:
-            return " ".join(first.split()[:8])
-        if cfg:
-            return self._ai_generate_heading(cfg, "", cue, meta)
-        return cue or "Viral Reel"
-
-    def _ensure_caption_matches_heading(self, caption, heading):
-        if not caption or not heading:
-            return caption
-        hw = {w for w in re.findall(r"[a-z]{4,}", heading.lower())
-              if w not in STOPWORDS}
-        if not hw:
-            return caption
-        cw = {w for w in re.findall(r"[a-z]{4,}", caption.lower())}
-        if hw & cw:
-            return caption
-        return f"{heading.rstrip('.')}. {caption}"
-
-    def _context_block(self, meta, desc_limit=300, transcript_limit=900):
-        ctx = []
-        if meta.get("title"):
-            ctx.append(f"Video title: {meta['title']}")
-        if meta.get("channel"):
-            ctx.append(f"Channel: {meta['channel']}")
-        if meta.get("category"):
-            ctx.append(f"Category: {meta['category']}")
-        if meta.get("tags"):
-            ctx.append("Video tags: " + ", ".join(meta["tags"][:12]))
-        if meta.get("description"):
-            ctx.append(f"Video description: {clip_text(meta['description'], desc_limit)}")
-        if meta.get("transcript"):
-            ctx.append(f"Transcript excerpt: "
-                       f"{clip_text(meta['transcript'], transcript_limit)}")
-        return "\n".join(ctx)
-
-    # -----------------------------------------------------------------------
-    # DYNAMIC QUERIES
-    # -----------------------------------------------------------------------
-    def _refresh_queries_on_launch(self):
-        try:
-            qs = _pick_fresh_queries(6)
-            if getattr(self, "queries_text", None):
-                self.queries_text.delete("1.0", "end")
-                self.queries_text.insert("1.0", "\n".join(qs))
-                self._snapshot_cfg()
-                self._log(f"🎲 Launch queries (fresh): {' | '.join(qs)}")
-        except Exception as exc:
-            self._log(f"Launch query refresh failed: {exc}")
-
-    def _refresh_queries_on_failure(self):
-        try:
-            qs = _pick_fresh_queries(6)
-            if getattr(self, "queries_text", None):
-                self.queries_text.delete("1.0", "end")
-                self.queries_text.insert("1.0", "\n".join(qs))
-                self._snapshot_cfg()
-                self._log(f"🔄 Failure → new queries: {' | '.join(qs)}")
-        except Exception:
-            pass
-
-    # -----------------------------------------------------------------------
-    # DAILY TIMER
-    # -----------------------------------------------------------------------
-    def _start_daily_timer(self):
-        if self._closing:
-            return
-        self._daily_timer_job = self.after(1000, self._daily_tick)
-
-    def _daily_tick(self):
-        if self._closing:
-            return
-        try:
-            self._update_daily_ui()
-        except Exception:
-            pass
-        self._daily_timer_job = self.after(1000, self._daily_tick)
-
-    def _update_daily_ui(self):
-        rows = getattr(self, "daily_rows", None)
-        if not rows:
-            return
-        reset_secs = _next_reset_seconds()
-        c = self.theme()
-        for plat, widgets in rows.items():
-            try:
-                allowed, until, count, limit = self.daily_state.can_post(plat)
-                widgets["count"].configure(text=f"{count} / {limit}")
-                if allowed:
-                    status = f"✅ Ready ({limit - count} left)"
-                    timer = f"↻ resets in {fmt_countdown(reset_secs)}"
-                    widgets["status"].configure(fg=c["success"])
-                    widgets["timer"].configure(fg=c["muted"])
-                else:
-                    status = "⏸ Blocked"
-                    timer = f"⏳ available in {fmt_countdown(until)}"
-                    widgets["status"].configure(fg=c["danger"])
-                    widgets["timer"].configure(fg=c["danger"])
-                widgets["status"].configure(text=status)
-                widgets["timer"].configure(text=timer)
-                try:
-                    cur = int(self.daily_limit_vars[plat].get())
-                    if cur != limit:
-                        self.daily_state.set_limit(plat, cur)
-                except Exception:
-                    pass
-            except Exception:
-                pass
-        try:
-            blocked = [p for p in PLATFORMS if not self.daily_state.can_post(p)[0]]
-            if blocked and not self.scheduler_running:
-                self.status_var.set(
-                    f"⏸ {len(blocked)} platform(s) at daily limit — "
-                    f"auto-resume in {fmt_countdown(reset_secs)}")
-        except Exception:
-            pass
-
-    def _reset_daily_click(self):
-        self.daily_state.reset_all_counts()
-        self._update_daily_ui()
-        self._log("🔄 Daily counters reset for all platforms.")
-        self._set_activity("🔄 Daily counters reset")
-
-    def _daily_limit_changed(self, platform):
-        try:
-            val = int(self.daily_limit_vars[platform].get())
-            val = max(1, min(1000, val))
-            self.daily_state.set_limit(platform, val)
-            self.daily_limit_vars[platform].set(str(val))
-            self._log(f"📊 {platform} daily limit set to {val}")
-        except Exception:
-            try:
-                self.daily_limit_vars[platform].set(
-                    str(self.daily_state.get_limit(platform)))
-            except Exception:
-                pass
-
-    # -----------------------------------------------------------------------
-    # PLATFORM IN-FLIGHT GUARD
-    # -----------------------------------------------------------------------
-    def _acquire_platform(self, platform):
-        with self._in_flight_lock:
-            if platform in self._in_flight:
-                return False
-            self._in_flight.add(platform)
-            return True
-
-    def _release_platform(self, platform):
-        with self._in_flight_lock:
-            self._in_flight.discard(platform)
-
-    # -----------------------------------------------------------------------
-    # WIDGET FACTORIES
-    # -----------------------------------------------------------------------
-    def _mk_label(self, parent, key, kind="muted", **kw):
-        w = tk.Label(parent, text=self._t(key), anchor="w", **kw)
-        self._themed_tk.append((w, kind))
-        self._reg(w, key)
-        return w
-
-    def _mk_text(self, parent, height=4, **kw):
-        w = tk.Text(parent, height=height, wrap="word", relief="flat", borderwidth=1,
-                    highlightthickness=1, font=(self.font_family, 9), **kw)
-        self._themed_tk.append((w, "text"))
-        return w
-
-    def _mk_button(self, parent, key, command, style="normal", **kw):
-        c = self.theme()
-        bg = {"primary": c["btn_bg"], "success": c["success"],
-              "danger": c["danger"], "normal": c["card"]}.get(style, c["card"])
-        fg = {"primary": c["btn_fg"], "success": c["success_fg"],
-              "danger": c["danger_fg"], "normal": c["fg"]}.get(style, c["fg"])
-        btn = tk.Button(parent, text=self._t(key), command=command, bg=bg, fg=fg,
-                        activebackground=c["accent2"], activeforeground=c["bg"],
-                        relief="flat", highlightthickness=1,
-                        highlightbackground=c["border"],
-                        font=(self.font_family, 8, "bold"), cursor="hand2",
-                        padx=6, pady=2, **kw)
-        self._themed_tk.append((btn, "button"))
-        self._reg(btn, key)
-        return btn
-
-    # -----------------------------------------------------------------------
-    # UI BUILD
-    # -----------------------------------------------------------------------
     def _build_ui(self):
-        self._themed_panels = []
-        self._themed_tk = []
-        self.theme_buttons = {}
-        self.daily_rows = {}
+        nb = ttk.Notebook(self)
+        nb.pack(fill="both", expand=True, padx=8, pady=8)
 
-        self.grid_rowconfigure(0, weight=0)
-        self.grid_rowconfigure(1, weight=0)
-        self.grid_rowconfigure(2, weight=1)
-        self.grid_rowconfigure(3, weight=0)
-        self.grid_columnconfigure(0, weight=1)
+        self.tab_accounts = ttk.Frame(nb)
+        self.tab_ai = ttk.Frame(nb)
+        self.tab_video = ttk.Frame(nb)
+        self.tab_queue = ttk.Frame(nb)
+        self.tab_log = ttk.Frame(nb)
+        nb.add(self.tab_accounts, text="Accounts")
+        nb.add(self.tab_ai, text="AI")
+        nb.add(self.tab_video, text="Video")
+        nb.add(self.tab_queue, text="Queue")
+        nb.add(self.tab_log, text="Log")
 
-        self.bg_canvas = AnimatedBackground(self, self)
-        self.bg_canvas.place(x=0, y=0, relwidth=1, relheight=1)
+        self._build_accounts()
+        self._build_ai()
+        self._build_video()
+        self._build_queue()
+        self._build_log()
 
-        top = tk.Frame(self, padx=10, pady=6)
-        top.grid(row=0, column=0, sticky="ew")
-        top.grid_columnconfigure(1, weight=1)
-        self._themed_tk.append((top, "bgframe"))
+    def _entry(self, parent, label, var, row, col=0, show=None, width=42):
+        ttk.Label(parent, text=label).grid(row=row, column=col, sticky="w", padx=6, pady=4)
+        e = ttk.Entry(parent, textvariable=var, width=width, show=show)
+        e.grid(row=row, column=col + 1, sticky="we", padx=6, pady=4)
+        return e
 
-        self.title_label = tk.Label(top, text=self._t("app_title"),
-                                    font=(self.font_family, 15, "bold"))
-        self.title_label.grid(row=0, column=0, sticky="w")
-        self._themed_tk.append((self.title_label, "logo"))
+    def _build_accounts(self):
+        f = self.tab_accounts
+        f.columnconfigure(1, weight=1)
 
-        self.badge_label = tk.Label(top, textvariable=self.ai_mode_badge,
-                                    font=(self.font_family, 9, "bold"), padx=8, pady=2)
-        self.badge_label.grid(row=0, column=2, padx=6)
-        self._themed_tk.append((self.badge_label, "label"))
+        self.v_email = tk.StringVar()
+        self.v_password = tk.StringVar()
+        self._entry(f, "Login email", self.v_email, 0)
+        self._entry(f, "Login password", self.v_password, 1, show="*")
 
-        self.lang_box = ttk.Combobox(top, textvariable=self.language, values=LANG_ORDER,
-                                     width=10, state="readonly")
-        self.lang_box.grid(row=0, column=3, padx=4)
-        self.lang_box.bind("<<ComboboxSelected>>", lambda e: self._on_language_change())
+        ttk.Separator(f, orient="horizontal").grid(row=2, column=0, columnspan=3, sticky="we", pady=8)
 
-        donate = tk.Button(top, text=self._t("donate"),
-                           command=lambda: webbrowser.open(DONATE_URL),
-                           relief="flat", font=(self.font_family, 8, "bold"))
-        donate.grid(row=0, column=4, padx=4)
-        self._themed_tk.append((donate, "button"))
-        self._reg(donate, "donate")
+        self.v_fb_page = tk.StringVar()
+        self.v_fb_token = tk.StringVar()
+        self.v_bsky_handle = tk.StringVar()
+        self.v_bsky_pw = tk.StringVar()
+        self.v_bsky_pds = tk.StringVar()
+        self.v_mast_instance = tk.StringVar()
+        self.v_mast_token = tk.StringVar()
+        self.v_li_author = tk.StringVar()
+        self.v_li_token = tk.StringVar()
+        self.v_x_key = tk.StringVar()
+        self.v_x_secret = tk.StringVar()
+        self.v_x_at = tk.StringVar()
+        self.v_x_as = tk.StringVar()
+        self.v_th_user = tk.StringVar()
+        self.v_th_token = tk.StringVar()
+        self.v_tg_bot = tk.StringVar()
+        self.v_tg_chat = tk.StringVar()
 
-        act = tk.Frame(self, padx=10, pady=2)
-        act.grid(row=1, column=0, sticky="ew")
-        self._themed_tk.append((act, "bgframe"))
-        tk.Label(act, text="📡", font=(self.font_family, 9),
-                 bg=self.theme()["bg"], fg=self.theme()["accent"]).pack(side="left")
-        self.activity_label = tk.Label(act, textvariable=self.activity_var,
-                                       anchor="w", font=(self.font_family, 9, "bold"))
-        self.activity_label.pack(side="left", padx=6, fill="x", expand=True)
-        self._themed_tk.append((self.activity_label, "muted"))
-
-        main = tk.Frame(self, padx=8, pady=4)
-        main.grid(row=2, column=0, sticky="nsew")
-        main.grid_columnconfigure(0, weight=4)
-        main.grid_columnconfigure(1, weight=5)
-        main.grid_rowconfigure(0, weight=1)
-        self._themed_tk.append((main, "bgframe"))
-
-        self.left_scroll = ScrollableFrame(main, self)
-        self.left_scroll.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        self._themed_tk.append((self.left_scroll, "bgframe"))
-        self._themed_tk.append((self.left_scroll.canvas, "canvas"))
-        self._themed_tk.append((self.left_scroll.inner, "bgframe"))
-        left = self.left_scroll.inner
-
-        self._build_platform_creds_panel(left)
-        self._build_ai_panel(left)
-        self._build_campaign_panel(left)
-        self._build_search_panel(left)
-
-        right = tk.Frame(main)
-        right.grid(row=0, column=1, sticky="nsew")
-        self._themed_tk.append((right, "bgframe"))
-
-        nb = ttk.Notebook(right)
-        nb.pack(fill="both", expand=True)
-        self.notebook = nb
-
-        self._build_composer_tab(nb)
-        self._build_autoposter_tab(nb)
-        self._build_library_tab(nb)
-        self._build_log_tab(nb)
-        self._build_accounts_tab(nb)
-        self._build_daily_limits_tab(nb)
-        self._build_themes_tab(nb)
-
-        bottom = tk.Frame(self, padx=10, pady=4)
-        bottom.grid(row=3, column=0, sticky="ew")
-        self._themed_tk.append((bottom, "bgframe"))
-        self.status_label = tk.Label(bottom, textvariable=self.status_var, anchor="w",
-                                     font=(self.font_family, 9, "bold"))
-        self.status_label.pack(side="left", fill="x", expand=True)
-        self._themed_tk.append((self.status_label, "muted"))
-        self.progress = ttk.Progressbar(bottom, mode="indeterminate", length=150)
-        self.progress.pack(side="right", padx=4)
-
-    def _tab(self, nb, key):
-        tab = tk.Frame(nb)
-        nb.add(tab, text=self._t(key))
-        self._themed_tk.append((tab, "bgframe"))
-        self._i18n_tabs.append((nb, tab, key))
-        return tab
-
-    def _panel(self, parent, key):
-        p = NeonPanel(parent, key, self)
-        p.pack(fill="x", pady=3, padx=2)
-        self._themed_panels.append(p)
-        return p
-
-    def _build_platform_creds_panel(self, parent):
-        p = self._panel(parent, "panel_platform")
-        top_row = tk.Frame(p.body)
-        top_row.pack(fill="x", pady=(0, 4))
-        self._themed_tk.append((top_row, "frame"))
-        box = ttk.Combobox(top_row, textvariable=self.active_platform, values=PLATFORMS,
-                           state="readonly", width=16)
-        box.pack(side="left", fill="x", expand=True)
-        box.bind("<<ComboboxSelected>>", lambda e: self._on_platform_change())
-        self._mk_button(top_row, "btn_test", self._test_active_platform).pack(
-            side="left", padx=(4, 0))
-        self._mk_button(top_row, "btn_test_post", self._test_real_post_click).pack(
-            side="left", padx=(4, 0))
-
-        self.creds_panel = p
-        self.creds_holder = tk.Frame(p.body)
-        self.creds_holder.pack(fill="x")
-        self._themed_tk.append((self.creds_holder, "frame"))
-        self.creds_widgets = {}
-
-        for plat, fields in PLATFORM_CREDS.items():
-            holder = tk.Frame(self.creds_holder)
-            self._themed_tk.append((holder, "frame"))
-            holder.grid_columnconfigure(0, weight=1)
-            holder.grid_columnconfigure(1, weight=1)
-            for idx, (key, label) in enumerate(fields):
-                cell = tk.Frame(holder)
-                cell.grid(row=idx // 2, column=idx % 2, sticky="ew",
-                          padx=(0, 4) if idx % 2 == 0 else 0, pady=1)
-                self._themed_tk.append((cell, "frame"))
-                lab = tk.Label(cell, text=label, anchor="w", font=(self.font_family, 8))
-                lab.pack(fill="x")
-                self._themed_tk.append((lab, "muted"))
-                secret = ("token" in key) or ("secret" in key) or ("password" in key)
-                ttk.Entry(cell, textvariable=self.cred_vars[plat][key],
-                          show="*" if secret else "").pack(fill="x")
-            self.creds_widgets[plat] = holder
-
-    def _on_platform_change(self):
-        plat = self.active_platform.get()
-        for name, holder in self.creds_widgets.items():
-            if name == plat:
-                holder.pack(fill="x")
-            else:
-                holder.pack_forget()
-        self._snapshot_cfg()
-
-    def _build_ai_panel(self, parent):
-        p = self._panel(parent, "panel_ai")
-        row1 = tk.Frame(p.body)
-        row1.pack(fill="x", pady=(0, 3))
-        self._themed_tk.append((row1, "frame"))
-        row1.grid_columnconfigure(0, weight=1)
-        row1.grid_columnconfigure(1, weight=2)
-
-        c0 = tk.Frame(row1)
-        c0.grid(row=0, column=0, sticky="ew", padx=(0, 4))
-        self._themed_tk.append((c0, "frame"))
-        self._mk_label(c0, "lbl_provider", "muted", font=(self.font_family, 8)).pack(fill="x")
-        prov = ttk.Combobox(c0, textvariable=self.provider, values=AI_PROVIDERS,
-                            state="readonly")
-        prov.pack(fill="x")
-        prov.bind("<<ComboboxSelected>>", lambda e: self._on_provider_change())
-
-        c1 = tk.Frame(row1)
-        c1.grid(row=0, column=1, sticky="ew")
-        self._themed_tk.append((c1, "frame"))
-        self._mk_label(c1, "lbl_model", "muted", font=(self.font_family, 8)).pack(fill="x")
-        mrow = tk.Frame(c1)
-        mrow.pack(fill="x")
-        self._themed_tk.append((mrow, "frame"))
-        self.model_box = ttk.Combobox(mrow, textvariable=self.ai_model,
-                                      values=AI_MODELS.get(self.provider.get(), ["default"]))
-        self.model_box.pack(side="left", fill="x", expand=True)
-        self._mk_button(mrow, "lbl_list_models", self._list_models_click).pack(
-            side="left", padx=(3, 0))
-
-        row2 = tk.Frame(p.body)
-        row2.pack(fill="x", pady=(0, 2))
-        self._themed_tk.append((row2, "frame"))
-        row2.grid_columnconfigure(0, weight=1)
-        row2.grid_columnconfigure(1, weight=1)
-
-        b0 = tk.Frame(row2)
-        b0.grid(row=0, column=0, sticky="ew", padx=(0, 4))
-        self._themed_tk.append((b0, "frame"))
-        self._mk_label(b0, "lbl_base_url", "muted", font=(self.font_family, 8)).pack(fill="x")
-        ttk.Entry(b0, textvariable=self.base_url).pack(fill="x")
-
-        b1 = tk.Frame(row2)
-        b1.grid(row=0, column=1, sticky="ew")
-        self._themed_tk.append((b1, "frame"))
-        self._mk_label(b1, "lbl_api_key", "muted", font=(self.font_family, 8)).pack(fill="x")
-        ttk.Entry(b1, textvariable=self.api_key, show="*").pack(fill="x")
-
-    def _build_campaign_panel(self, parent):
-        p = self._panel(parent, "panel_campaign")
-
-        head_row = tk.Frame(p.body)
-        head_row.pack(fill="x", pady=(0, 3))
-        self._themed_tk.append((head_row, "frame"))
-        cm = ttk.Checkbutton(head_row, text=self._t("chk_match_video"),
-                             variable=self.match_video_text,
-                             command=self._snapshot_cfg)
-        cm.pack(side="left", padx=(0, 12))
-        self._reg(cm, "chk_match_video")
-        co = ttk.Checkbutton(head_row, text=self._t("chk_overlay"),
-                             variable=self.burn_overlay,
-                             command=self._snapshot_cfg)
-        co.pack(side="left", padx=(0, 12))
-        self._reg(co, "chk_overlay")
-        ct = ttk.Checkbutton(head_row, text=self._t("chk_use_topic"),
-                             variable=self.use_topic, command=self._on_use_toggle)
-        ct.pack(side="left", padx=(0, 12))
-        self._reg(ct, "chk_use_topic")
-        ch = ttk.Checkbutton(head_row, text=self._t("chk_use_heading"),
-                             variable=self.use_heading, command=self._on_use_toggle)
-        ch.pack(side="left")
-        self._reg(ch, "chk_use_heading")
-
-        self._mk_label(p.body, "lbl_topic", "muted", font=(self.font_family, 8)).pack(fill="x")
-        trow = tk.Frame(p.body)
-        trow.pack(fill="x", pady=(0, 3))
-        self._themed_tk.append((trow, "frame"))
-        self.topic_entry = ttk.Entry(trow, textvariable=self.topic)
-        self.topic_entry.pack(side="left", fill="x", expand=True)
-        self.bg_topic_btn = self._mk_button(trow, "btn_ai_topic", self._ai_pick_topic_click)
-        self.bg_topic_btn.pack(side="left", padx=(3, 0))
-
-        self._mk_label(p.body, "lbl_heading", "muted", font=(self.font_family, 8)).pack(fill="x")
-        self.heading_entry = ttk.Entry(p.body, textvariable=self.video_heading)
-        self.heading_entry.pack(fill="x", pady=(0, 4))
-
-        grid = tk.Frame(p.body)
-        grid.pack(fill="x", pady=(0, 4))
-        self._themed_tk.append((grid, "frame"))
-        grid.grid_columnconfigure(0, weight=1)
-        grid.grid_columnconfigure(1, weight=2)
-        grid.grid_columnconfigure(2, weight=2)
-
-        g0 = tk.Frame(grid)
-        g0.grid(row=0, column=0, sticky="ew", padx=(0, 4))
-        self._themed_tk.append((g0, "frame"))
-        self._mk_label(g0, "lbl_hashtags", "muted", font=(self.font_family, 8)).pack(fill="x")
-        ttk.Spinbox(g0, from_=1, to=12, textvariable=self.hashtag_count,
-                    width=5, command=self._snapshot_cfg).pack(fill="x")
-
-        g1 = tk.Frame(grid)
-        g1.grid(row=0, column=1, sticky="ew", padx=(0, 4))
-        self._themed_tk.append((g1, "frame"))
-        self._mk_label(g1, "lbl_target", "muted", font=(self.font_family, 8)).pack(fill="x")
-        trow1 = tk.Frame(g1)
-        trow1.pack(fill="x")
-        self._themed_tk.append((trow1, "frame"))
-        tgt = ttk.Combobox(trow1, textvariable=self.video_target, values=TARGET_LENGTHS,
-                           state="readonly", width=8)
-        tgt.pack(side="left", fill="x", expand=True)
-        tgt.bind("<<ComboboxSelected>>", lambda e: self._snapshot_cfg())
-        cst = ttk.Entry(trow1, textvariable=self.custom_target, width=6)
-        cst.pack(side="left", padx=(2, 0))
-        cst.bind("<FocusOut>", lambda e: self._snapshot_cfg())
-        cst.bind("<Return>", lambda e: self._snapshot_cfg())
-
-        g2 = tk.Frame(grid)
-        g2.grid(row=0, column=2, sticky="ew")
-        self._themed_tk.append((g2, "frame"))
-        self._mk_label(g2, "lbl_orientation", "muted", font=(self.font_family, 8)).pack(fill="x")
-        ob = ttk.Combobox(g2, textvariable=self.orientation, values=ORIENTATIONS,
-                          state="readonly")
-        ob.pack(fill="x")
-        ob.bind("<<ComboboxSelected>>", lambda e: self._snapshot_cfg())
-
-        cb_grid = tk.Frame(p.body)
-        cb_grid.pack(fill="x", pady=2)
-        self._themed_tk.append((cb_grid, "frame"))
-        cb_grid.grid_columnconfigure(0, weight=1)
-        cb_grid.grid_columnconfigure(1, weight=1)
-
-        checks = [
-            ("chk_auto_hashtags", self.auto_hashtags),
-            ("chk_recreate", self.auto_recreate),
-            ("chk_verify", self.verify_posts),
-            ("chk_retry", self.retry_fail),
-            ("chk_rotate", self.rotate_queries),
-            ("chk_force", self.force_render),
-            ("chk_auto_queries", self.auto_refresh_queries),
+        row = 3
+        specs = [
+            ("Facebook page id", self.v_fb_page, None),
+            ("Facebook page token", self.v_fb_token, "*"),
+            ("Bluesky handle", self.v_bsky_handle, None),
+            ("Bluesky app password", self.v_bsky_pw, "*"),
+            ("Bluesky PDS", self.v_bsky_pds, None),
+            ("Mastodon instance", self.v_mast_instance, None),
+            ("Mastodon token", self.v_mast_token, "*"),
+            ("LinkedIn author urn", self.v_li_author, None),
+            ("LinkedIn token", self.v_li_token, "*"),
+            ("X api key", self.v_x_key, "*"),
+            ("X api secret", self.v_x_secret, "*"),
+            ("X access token", self.v_x_at, "*"),
+            ("X access secret", self.v_x_as, "*"),
+            ("Threads user id", self.v_th_user, None),
+            ("Threads token", self.v_th_token, "*"),
+            ("Telegram bot token", self.v_tg_bot, "*"),
+            ("Telegram chat id", self.v_tg_chat, None),
         ]
-        for idx, (key, var) in enumerate(checks):
-            cb = ttk.Checkbutton(cb_grid, text=self._t(key), variable=var,
-                                 command=self._snapshot_cfg)
-            cb.grid(row=idx // 2, column=idx % 2, sticky="w", padx=2, pady=1)
-            self._reg(cb, key)
+        for label, var, show in specs:
+            self._entry(f, label, var, row, show=show)
+            row += 1
 
-    def _build_search_panel(self, parent):
-        p = self._panel(parent, "panel_search")
-        self._mk_label(p.body, "lbl_queries", "muted", font=(self.font_family, 8)).pack(fill="x")
-        self.queries_text = self._mk_text(p.body, height=4)
-        self.queries_text.pack(fill="x", pady=(1, 3))
-        self.queries_text.insert("1.0", "\n".join(self.cfg.get("search_queries")
-                                                  or _pick_fresh_queries(6)))
-        row = tk.Frame(p.body)
-        row.pack(fill="x")
-        self._themed_tk.append((row, "frame"))
-        self._mk_button(row, "btn_save_queries", self._snapshot_cfg).pack(
-            side="left", fill="x", expand=True, padx=(0, 2))
-        self._mk_button(row, "btn_ai_queries", self._ai_generate_queries_click).pack(
-            side="left", fill="x", expand=True, padx=(0, 2))
-        self._mk_button(row, "btn_clear_queries", self._clear_queries_click, "danger").pack(
-            side="left", fill="x", expand=True)
+        ttk.Button(f, text="Save credentials", command=self.save_credentials).grid(
+            row=row, column=0, columnspan=2, pady=12)
 
-    def _clear_queries_click(self):
-        try:
-            self.queries_text.delete("1.0", "end")
-            self._snapshot_cfg()
-            self._log("🧹 Search queries cleared (defaults will be used as fallback).")
-            self._set_activity("🧹 Queries cleared")
-        except Exception as exc:
-            self._log(f"Clear queries failed: {exc}")
+    def _build_ai(self):
+        f = self.tab_ai
+        f.columnconfigure(1, weight=1)
 
-    def _build_composer_tab(self, nb):
-        tab = self._tab(nb, "tab_composer")
-        wrap = tk.Frame(tab)
-        wrap.pack(fill="both", expand=True, padx=6, pady=6)
-        self._themed_tk.append((wrap, "bgframe"))
+        self.v_provider = tk.StringVar(value="ollama")
+        self.v_model = tk.StringVar()
+        self.v_base = tk.StringVar()
+        self.v_ai_key = tk.StringVar()
+        self.v_temp = tk.DoubleVar(value=0.7)
+        self.v_topic = tk.StringVar()
+        self.v_heading = tk.StringVar()
 
-        row = tk.Frame(wrap)
-        row.pack(fill="x", pady=(0, 4))
-        self._themed_tk.append((row, "bgframe"))
-        row.grid_columnconfigure(0, weight=1)
-        row.grid_columnconfigure(1, weight=1)
+        ttk.Label(f, text="Provider").grid(row=0, column=0, sticky="w", padx=6, pady=4)
+        ttk.Combobox(f, textvariable=self.v_provider, state="readonly",
+                     values=["ollama", "openai", "anthropic", "gemini"]).grid(
+            row=0, column=1, sticky="we", padx=6, pady=4)
+        self._entry(f, "Model", self.v_model, 1)
+        self._entry(f, "Base URL (ollama)", self.v_base, 2)
+        self._entry(f, "API key", self.v_ai_key, 3, show="*")
 
-        c0 = tk.Frame(row)
-        c0.grid(row=0, column=0, sticky="ew", padx=(0, 4))
-        self._themed_tk.append((c0, "bgframe"))
-        self._mk_label(c0, "lbl_video_url", "muted", font=(self.font_family, 8)).pack(fill="x")
-        self.video_url_entry = ttk.Entry(c0, textvariable=self.video_url)
-        self.video_url_entry.pack(fill="x")
-        self.video_url_entry.bind("<FocusOut>", lambda e: self._on_url_edited())
-        self.video_url_entry.bind("<Return>", lambda e: self._on_url_edited())
+        ttk.Label(f, text="Temperature").grid(row=4, column=0, sticky="w", padx=6, pady=4)
+        ttk.Scale(f, from_=0.0, to=1.5, variable=self.v_temp,
+                  orient="horizontal").grid(row=4, column=1, sticky="we", padx=6, pady=4)
 
-        c1 = tk.Frame(row)
-        c1.grid(row=0, column=1, sticky="ew")
-        self._themed_tk.append((c1, "bgframe"))
-        self._mk_label(c1, "lbl_news_url", "muted", font=(self.font_family, 8)).pack(fill="x")
-        nrow = tk.Frame(c1)
-        nrow.pack(fill="x")
-        self._themed_tk.append((nrow, "bgframe"))
-        ttk.Entry(nrow, textvariable=self.news_url).pack(side="left", fill="x", expand=True)
-        self._mk_button(nrow, "btn_fetch_news", self._fetch_news_article).pack(
-            side="left", padx=(3, 0))
+        self._entry(f, "Topic", self.v_topic, 5)
+        self._entry(f, "Heading", self.v_heading, 6)
 
-        qrow = tk.Frame(wrap)
-        qrow.pack(fill="x", pady=(2, 4))
-        self._themed_tk.append((qrow, "bgframe"))
-        self._mk_label(qrow, "lbl_manual_query", "muted",
-                       font=(self.font_family, 8)).pack(side="left", padx=(0, 4))
-        self.manual_query_entry = ttk.Entry(qrow, textvariable=self.manual_query)
-        self.manual_query_entry.pack(side="left", fill="x", expand=True)
-        self.manual_query_entry.bind("<Return>", lambda e: self._manual_search_click())
-        self._mk_button(qrow, "btn_search", self._manual_search_click, "primary").pack(
-            side="left", padx=(3, 0))
+        self.v_use_topic = tk.BooleanVar(value=True)
+        self.v_use_heading = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f, text="Use topic in prompt", variable=self.v_use_topic).grid(
+            row=7, column=1, sticky="w", padx=6)
+        ttk.Checkbutton(f, text="Use heading in prompt", variable=self.v_use_heading).grid(
+            row=8, column=1, sticky="w", padx=6)
 
-        opts = tk.Frame(wrap)
-        opts.pack(fill="x", pady=3)
-        self._themed_tk.append((opts, "bgframe"))
-        cb1 = ttk.Checkbutton(opts, text=self._t("chk_video_url"),
-                              variable=self.inc_video_url,
-                              command=self._snapshot_cfg)
-        cb1.pack(side="left", padx=(0, 12))
-        self._reg(cb1, "chk_video_url")
-        cb2 = ttk.Checkbutton(opts, text=self._t("chk_news_url"),
-                              variable=self.inc_news_url,
-                              command=self._snapshot_cfg)
-        cb2.pack(side="left")
-        self._reg(cb2, "chk_news_url")
+        ttk.Button(f, text="Save AI settings", command=self.save_ai).grid(
+            row=9, column=0, columnspan=2, pady=12)
 
-        mrow = tk.Frame(wrap)
-        mrow.pack(fill="x", pady=2)
-        self._themed_tk.append((mrow, "bgframe"))
-        mp = ttk.Checkbutton(mrow, text=self._t("chk_multipost_accounts"),
-                             variable=self.multipost_accounts,
-                             command=self._snapshot_cfg)
-        mp.pack(side="left")
-        self._reg(mp, "chk_multipost_accounts")
+    def _build_video(self):
+        f = self.tab_video
+        f.columnconfigure(1, weight=1)
 
-        self._mk_label(wrap, "lbl_post_text", "muted", font=(self.font_family, 8)).pack(fill="x")
-        self.post_text = self._mk_text(wrap, height=7)
-        self.post_text.pack(fill="both", expand=True, pady=4)
-        self.post_text.bind("<<Modified>>", self._on_caption_modified)
+        self.v_source = tk.StringVar()
+        self._entry(f, "Video URL", self.v_source, 0, width=56)
 
-        self._mk_label(wrap, "lbl_instructions", "muted",
-                       font=(self.font_family, 8)).pack(fill="x")
-        self.instructions_text = self._mk_text(wrap, height=2)
-        self.instructions_text.pack(fill="x", pady=(0, 4))
+        ttk.Button(f, text="Add URL to queue", command=self.add_url).grid(
+            row=1, column=1, sticky="w", padx=6, pady=4)
+        ttk.Button(f, text="Add local files", command=self.add_files).grid(
+            row=2, column=1, sticky="w", padx=6, pady=4)
 
-        tools = tk.Frame(wrap)
-        tools.pack(fill="x", pady=2)
-        self._themed_tk.append((tools, "bgframe"))
-        for key, fn in (("btn_ai_caption", self._tool_ai_caption),
-                        ("btn_polish", self._tool_polish),
-                        ("btn_add_hashtags", self._tool_hashtags),
-                        ("btn_clear_caption", self._tool_clear_caption)):
-            self._mk_button(tools, key, fn).pack(side="left", padx=2)
+        self.v_overlay = tk.BooleanVar(value=False)
+        self.chk_overlay = ttk.Checkbutton(f, text="Text on video",
+                                           variable=self.v_overlay)
+        self.chk_overlay.grid(row=3, column=1, sticky="w", padx=6, pady=6)
 
-        act = tk.Frame(wrap)
-        act.pack(fill="x", pady=6)
-        self._themed_tk.append((act, "bgframe"))
-        self._mk_button(act, "btn_post_now", lambda: self._post_now(), "primary").pack(
-            side="left", fill="x", expand=True, padx=(0, 4))
-        self._mk_button(act, "btn_fetch", self._fetch_fresh_click).pack(side="left", padx=2)
-        self._mk_button(act, "btn_render", self._render_click).pack(side="left", padx=2)
+        self.v_ding = tk.BooleanVar(value=True)
+        self.v_mute = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="Success ding", variable=self.v_ding).grid(
+            row=4, column=1, sticky="w", padx=6)
+        ttk.Checkbutton(f, text="Mute", variable=self.v_mute).grid(
+            row=5, column=1, sticky="w", padx=6)
+        ttk.Button(f, text="Test ding", command=self._post_ding).grid(
+            row=6, column=1, sticky="w", padx=6, pady=6)
 
-        self.char_label = tk.Label(wrap, text="0", anchor="e")
-        self.char_label.pack(fill="x")
-        self._themed_tk.append((self.char_label, "muted"))
+        ttk.Label(f, text="Platforms").grid(row=7, column=0, sticky="nw", padx=6, pady=8)
+        self.platform_vars = {}
+        pf = ttk.Frame(f)
+        pf.grid(row=7, column=1, sticky="w", padx=6)
+        for i, p in enumerate(PLATFORMS):
+            var = tk.BooleanVar(value=p == "bluesky")
+            self.platform_vars[p] = var
+            ttk.Checkbutton(pf, text=p.title(), variable=var).grid(
+                row=i // 3, column=i % 3, sticky="w", padx=8, pady=2)
 
-    def _build_autoposter_tab(self, nb):
-        tab = self._tab(nb, "tab_autoposter")
-        p = self._panel(tab, "panel_activity")
-        row = tk.Frame(p.body)
-        row.pack(fill="x", pady=2)
-        self._themed_tk.append((row, "frame"))
-        self._mk_label(row, "lbl_interval", "muted", font=(self.font_family, 8)).pack(side="left")
-        spin = ttk.Spinbox(row, from_=1, to=48, textvariable=self.posts_per_hour,
-                           width=5, command=self._on_rate_change)
-        spin.pack(side="left", padx=4)
-        spin.bind("<FocusOut>", lambda e: self._on_rate_change())
-        self.rate_label = tk.Label(row, text="", anchor="w")
-        self.rate_label.pack(side="left", padx=6)
-        self._themed_tk.append((self.rate_label, "muted"))
+        ttk.Button(f, text="Start posting", command=self.start_posting).grid(
+            row=8, column=1, sticky="w", padx=6, pady=12)
+        ttk.Button(f, text="Stop", command=self.stop_posting).grid(
+            row=9, column=1, sticky="w", padx=6, pady=4)
+        ttk.Button(f, text="Test real post", command=self._test_real_post_click).grid(
+            row=10, column=1, sticky="w", padx=6, pady=4)
 
-        btns = tk.Frame(p.body)
-        btns.pack(fill="x", pady=4)
-        self._themed_tk.append((btns, "frame"))
-        self.start_btn = self._mk_button(btns, "btn_start", self._start_scheduler, "success")
-        self.start_btn.pack(side="left", fill="x", expand=True, padx=(0, 4))
-        self.stop_btn = self._mk_button(btns, "btn_stop", self._stop_scheduler, "danger")
-        self.stop_btn.pack(side="left", fill="x", expand=True)
-        self.stop_btn.configure(state="disabled")
+    def _build_queue(self):
+        f = self.tab_queue
+        f.columnconfigure(0, weight=1)
+        f.rowconfigure(0, weight=1)
+        self.lst_queue = tk.Listbox(f, height=20)
+        self.lst_queue.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
+        btns = ttk.Frame(f)
+        btns.grid(row=1, column=0, sticky="w", padx=6, pady=6)
+        ttk.Button(btns, text="Remove selected", command=self.remove_selected).pack(side="left")
+        ttk.Button(btns, text="Clear queue", command=self.clear_queue).pack(side="left", padx=6)
 
-        self.sched_progress = ttk.Progressbar(p.body, mode="determinate", maximum=100)
-        self.sched_progress.pack(fill="x", pady=3)
-        sched_lbl = tk.Label(p.body, textvariable=self.sched_text, anchor="w")
-        sched_lbl.pack(fill="x")
-        self._themed_tk.append((sched_lbl, "muted"))
+    def _build_log(self):
+        f = self.tab_log
+        f.columnconfigure(0, weight=1)
+        f.rowconfigure(0, weight=1)
+        self.txt_log = tk.Text(f, height=24, state="disabled", wrap="word")
+        self.txt_log.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
 
-        p2 = self._panel(tab, "panel_activity")
-        self.feed_text = self._mk_text(p2.body, height=12)
-        self.feed_text.pack(fill="both", expand=True)
-        self.feed_text.configure(state="disabled")
+    # ---- config <-> UI ----
 
-    def _build_daily_limits_tab(self, nb):
-        tab = self._tab(nb, "tab_daily")
-        info = tk.Label(
-            tab, anchor="w", justify="left", font=(self.font_family, 9),
-            text=("Per-platform daily posting thresholds. When a platform hits its "
-                  "limit, posts to it are skipped until local midnight (reset time). "
-                  "The scheduler resumes automatically when the timer hits 0. "
-                  "Each row shows a live countdown to when that platform is usable again."))
-        info.pack(fill="x", padx=8, pady=(8, 4))
-        self._themed_tk.append((info, "muted"))
+    def _load_config_into_ui(self):
+        c = self.cfg
+        self.v_email.set(c.get("accounts", "email"))
+        self.v_password.set(c.get("accounts", "password"))
+        self.v_fb_page.set(c.get("accounts", "facebook", "page_id"))
+        self.v_fb_token.set(c.get("accounts", "facebook", "page_token"))
+        self.v_bsky_handle.set(c.get("accounts", "bluesky", "handle"))
+        self.v_bsky_pw.set(c.get("accounts", "bluesky", "app_password"))
+        self.v_bsky_pds.set(c.get("accounts", "bluesky", "pds", default="https://bsky.social"))
+        self.v_mast_instance.set(c.get("accounts", "mastodon", "instance"))
+        self.v_mast_token.set(c.get("accounts", "mastodon", "token"))
+        self.v_li_author.set(c.get("accounts", "linkedin", "author_urn"))
+        self.v_li_token.set(c.get("accounts", "linkedin", "token"))
+        self.v_x_key.set(c.get("accounts", "x", "api_key"))
+        self.v_x_secret.set(c.get("accounts", "x", "api_secret"))
+        self.v_x_at.set(c.get("accounts", "x", "access_token"))
+        self.v_x_as.set(c.get("accounts", "x", "access_secret"))
+        self.v_th_user.set(c.get("accounts", "threads", "user_id"))
+        self.v_th_token.set(c.get("accounts", "threads", "token"))
+        self.v_tg_bot.set(c.get("accounts", "telegram", "bot_token"))
+        self.v_tg_chat.set(c.get("accounts", "telegram", "chat_id"))
 
-        header = tk.Frame(tab)
-        header.pack(fill="x", padx=8, pady=(4, 2))
-        self._themed_tk.append((header, "bgframe"))
-        for idx, wgt in enumerate((2, 1, 2, 2, 3)):
-            header.grid_columnconfigure(idx, weight=wgt)
-        for idx, txt in enumerate(("Platform", "Limit", "Today", "Status", "Timer")):
-            lbl = tk.Label(header, text=txt, anchor="w",
-                           font=(self.font_family, 9, "bold"))
-            lbl.grid(row=0, column=idx, sticky="ew", padx=4)
-            self._themed_tk.append((lbl, "muted"))
+        self.v_provider.set(c.get("ai", "provider", default="ollama"))
+        self.v_model.set(c.get("ai", "model"))
+        self.v_base.set(c.get("ai", "base_url"))
+        self.v_ai_key.set(c.get("ai", "api_key"))
+        self.v_temp.set(float(c.get("ai", "temperature", default=0.7) or 0.7))
+        self.v_topic.set(c.get("topic"))
+        self.v_heading.set(c.get("heading"))
+        self.v_use_topic.set(bool(c.get("behaviour", "use_topic", default=True)))
+        self.v_use_heading.set(bool(c.get("behaviour", "use_heading", default=True)))
+        self.v_overlay.set(bool(c.get("behaviour", "burn_overlay", default=False)))
+        self.v_ding.set(bool(c.get("behaviour", "play_ding", default=True)))
+        self.v_mute.set(bool(c.get("behaviour", "mute_ding", default=False)))
+        enabled = c.get("behaviour", "enabled_platforms", default=["bluesky"])
+        for p, var in self.platform_vars.items():
+            var.set(p in enabled)
 
-        ttk.Separator(tab, orient="horizontal").pack(fill="x", padx=8, pady=2)
+    def save_credentials(self):
+        c = self.cfg
+        c.set(self.v_email.get().strip(), "accounts", "email")
+        c.set(self.v_password.get(), "accounts", "password")
+        c.set(self.v_fb_page.get().strip(), "accounts", "facebook", "page_id")
+        c.set(self.v_fb_token.get().strip(), "accounts", "facebook", "page_token")
+        c.set(self.v_bsky_handle.get().strip(), "accounts", "bluesky", "handle")
+        c.set(self.v_bsky_pw.get().strip(), "accounts", "bluesky", "app_password")
+        c.set(self.v_bsky_pds.get().strip() or "https://bsky.social", "accounts", "bluesky", "pds")
+        c.set(self.v_mast_instance.get().strip(), "accounts", "mastodon", "instance")
+        c.set(self.v_mast_token.get().strip(), "accounts", "mastodon", "token")
+        c.set(self.v_li_author.get().strip(), "accounts", "linkedin", "author_urn")
+        c.set(self.v_li_token.get().strip(), "accounts", "linkedin", "token")
+        c.set(self.v_x_key.get().strip(), "accounts", "x", "api_key")
+        c.set(self.v_x_secret.get().strip(), "accounts", "x", "api_secret")
+        c.set(self.v_x_at.get().strip(), "accounts", "x", "access_token")
+        c.set(self.v_x_as.get().strip(), "accounts", "x", "access_secret")
+        c.set(self.v_th_user.get().strip(), "accounts", "threads", "user_id")
+        c.set(self.v_th_token.get().strip(), "accounts", "threads", "token")
+        c.set(self.v_tg_bot.get().strip(), "accounts", "telegram", "bot_token")
+        c.set(self.v_tg_chat.get().strip(), "accounts", "telegram", "chat_id")
+        c.save()
+        self.log("Credentials saved to " + str(CONFIG_PATH))
 
-        scroll_wrap = tk.Frame(tab)
-        scroll_wrap.pack(fill="both", expand=True, padx=4, pady=2)
-        self._themed_tk.append((scroll_wrap, "bgframe"))
-        self.daily_rows_canvas = tk.Canvas(scroll_wrap, highlightthickness=0, bd=0)
-        self.daily_rows_canvas.pack(side="left", fill="both", expand=True)
-        self._themed_tk.append((self.daily_rows_canvas, "canvas"))
-        scrollbar = ttk.Scrollbar(scroll_wrap, orient="vertical",
-                                  command=self.daily_rows_canvas.yview)
-        scrollbar.pack(side="right", fill="y")
-        self.daily_rows_inner = tk.Frame(self.daily_rows_canvas)
-        self._themed_tk.append((self.daily_rows_inner, "bgframe"))
-        self._daily_rows_win = self.daily_rows_canvas.create_window(
-            (0, 0), window=self.daily_rows_inner, anchor="nw")
-        self.daily_rows_canvas.configure(yscrollcommand=scrollbar.set)
+    def save_ai(self):
+        c = self.cfg
+        c.set(self.v_provider.get(), "ai", "provider")
+        c.set(self.v_model.get().strip(), "ai", "model")
+        c.set(self.v_base.get().strip(), "ai", "base_url")
+        c.set(self.v_ai_key.get().strip(), "ai", "api_key")
+        c.set(float(self.v_temp.get()), "ai", "temperature")
+        c.set(self.v_topic.get().strip(), "topic")
+        c.set(self.v_heading.get().strip(), "heading")
+        c.set(bool(self.v_use_topic.get()), "behaviour", "use_topic")
+        c.set(bool(self.v_use_heading.get()), "behaviour", "use_heading")
+        c.set(bool(self.v_overlay.get()), "behaviour", "burn_overlay")
+        c.set(bool(self.v_ding.get()), "behaviour", "play_ding")
+        c.set(bool(self.v_mute.get()), "behaviour", "mute_ding")
+        c.set([p for p, v in self.platform_vars.items() if v.get()],
+              "behaviour", "enabled_platforms")
+        c.save()
+        self.log("AI and behaviour settings saved.")
 
-        def _inner_cfg(_e=None):
-            try:
-                self.daily_rows_canvas.configure(
-                    scrollregion=self.daily_rows_canvas.bbox("all"))
-            except Exception:
-                pass
-        self.daily_rows_inner.bind("<Configure>", _inner_cfg)
+    # ---- queue ----
 
-        def _canvas_cfg(e):
-            try:
-                self.daily_rows_canvas.itemconfigure(self._daily_rows_win, width=e.width)
-            except Exception:
-                pass
-        self.daily_rows_canvas.bind("<Configure>", _canvas_cfg)
+    def _refresh_queue(self):
+        self.lst_queue.delete(0, "end")
+        for p in self.queue_files:
+            self.lst_queue.insert("end", p.name)
 
-        for plat in PLATFORMS:
-            row = tk.Frame(self.daily_rows_inner)
-            row.pack(fill="x", pady=1)
-            self._themed_tk.append((row, "bgframe"))
-            for idx, wgt in enumerate((2, 1, 2, 2, 3)):
-                row.grid_columnconfigure(idx, weight=wgt)
-            name_lbl = tk.Label(row, text=plat, anchor="w",
-                                font=(self.font_family, 9, "bold"))
-            name_lbl.grid(row=0, column=0, sticky="ew", padx=4, pady=2)
-            self._themed_tk.append((name_lbl, "label"))
-
-            spin = ttk.Spinbox(row, from_=1, to=1000,
-                               textvariable=self.daily_limit_vars[plat], width=6)
-            spin.grid(row=0, column=1, sticky="ew", padx=4, pady=2)
-            spin.bind("<FocusOut>", lambda e, p=plat: self._daily_limit_changed(p))
-            spin.bind("<Return>", lambda e, p=plat: self._daily_limit_changed(p))
-
-            count_lbl = tk.Label(row, text="0 / 0", anchor="w",
-                                 font=(self.font_family, 9))
-            count_lbl.grid(row=0, column=2, sticky="ew", padx=4, pady=2)
-            self._themed_tk.append((count_lbl, "label"))
-
-            status_lbl = tk.Label(row, text="✅ Ready", anchor="w",
-                                  font=(self.font_family, 9, "bold"))
-            status_lbl.grid(row=0, column=3, sticky="ew", padx=4, pady=2)
-            self._themed_tk.append((status_lbl, "label"))
-
-            timer_lbl = tk.Label(row, text="↻ resets in —", anchor="w",
-                                 font=(self.font_family, 10, "bold"))
-            timer_lbl.grid(row=0, column=4, sticky="ew", padx=4, pady=2)
-            self._themed_tk.append((timer_lbl, "label"))
-
-            self.daily_rows[plat] = {
-                "count": count_lbl, "status": status_lbl, "timer": timer_lbl,
-                "spin": spin,
-            }
-
-        footer = tk.Frame(tab)
-        footer.pack(fill="x", padx=8, pady=6)
-        self._themed_tk.append((footer, "bgframe"))
-        self._mk_button(footer, "btn_reset_daily", self._reset_daily_click,
-                        "danger").pack(side="left")
-        self._update_daily_ui()
-
-    def _build_library_tab(self, nb):
-        tab = self._tab(nb, "tab_library")
-        bar = tk.Frame(tab)
-        bar.pack(fill="x", padx=6, pady=6)
-        self._themed_tk.append((bar, "bgframe"))
-        self._mk_button(bar, "btn_add_lib", self._add_to_library).pack(side="left")
-        self._mk_button(bar, "btn_pick_video", self._pick_local_video).pack(side="left", padx=3)
-        self._mk_button(bar, "btn_clear_lib", self._clear_library).pack(side="left", padx=3)
-        self._mk_button(bar, "btn_open_out",
-                        lambda: webbrowser.open(str(VIDEO_OUT_DIR))).pack(side="left")
-        self._mk_button(bar, "btn_clear_used", self._clear_used).pack(side="left", padx=3)
-        used = tk.Label(tab, textvariable=self.used_label, anchor="w")
-        used.pack(fill="x", padx=6)
-        self._themed_tk.append((used, "muted"))
-
-        stats_lbl = tk.Label(tab, textvariable=self.stats_var, anchor="w",
-                             justify="left", font=(self.font_family, 9, "bold"))
-        stats_lbl.pack(fill="x", padx=6, pady=(2, 4))
-        self.stats_label = stats_lbl
-        self._themed_tk.append((stats_lbl, "label"))
-
-        self.lib_list = tk.Listbox(tab, height=12)
-        self.lib_list.pack(fill="both", expand=True, padx=6, pady=4)
-        self._themed_tk.append((self.lib_list, "text"))
-        self.lib_list.bind("<<ListboxSelect>>", self._on_library_select)
-        self._refresh_library()
-
-    def _build_log_tab(self, nb):
-        tab = self._tab(nb, "tab_log")
-        bar = tk.Frame(tab)
-        bar.pack(fill="x", padx=6, pady=4)
-        self._themed_tk.append((bar, "bgframe"))
-        self._mk_button(bar, "btn_clear_log", self._clear_log).pack(side="left")
-        self._mk_button(bar, "btn_copy_log", self._copy_log).pack(side="left", padx=3)
-        self.log_text = self._mk_text(tab, height=18)
-        self.log_text.pack(fill="both", expand=True, padx=6, pady=(0, 6))
-        self.log_text.configure(state="disabled")
-
-    def _build_accounts_tab(self, nb):
-        tab = self._tab(nb, "tab_accounts")
-        self._mk_label(tab, "lbl_account_name", "muted",
-                       font=(self.font_family, 8)).pack(fill="x", padx=6, pady=(4, 0))
-        ttk.Entry(tab, textvariable=self.account_name).pack(fill="x", padx=6)
-        bar = tk.Frame(tab)
-        bar.pack(fill="x", padx=6, pady=4)
-        self._themed_tk.append((bar, "bgframe"))
-        self._mk_button(bar, "btn_save_account", self._save_current_account, "primary"
-                        ).pack(side="left")
-        self._mk_button(bar, "btn_load_account", self._load_selected_account
-                        ).pack(side="left", padx=3)
-        self._mk_button(bar, "btn_delete_account", self._delete_selected_account, "danger"
-                        ).pack(side="left")
-        self._mk_button(bar, "btn_post_all", self._post_all_accounts, "success"
-                        ).pack(side="left", padx=3)
-        self.acct_list = tk.Listbox(tab, height=10)
-        self.acct_list.pack(fill="both", expand=True, padx=6, pady=4)
-        self._themed_tk.append((self.acct_list, "text"))
-        help_lbl = tk.Label(tab, text=self._t("help_text"), anchor="w", justify="left",
-                            wraplength=460, font=(self.font_family, 8))
-        help_lbl.pack(fill="x", padx=6, pady=4)
-        self._themed_tk.append((help_lbl, "muted"))
-
-    def _build_themes_tab(self, nb):
-        tab = self._tab(nb, "tab_themes")
-        grid = tk.Frame(tab)
-        grid.pack(fill="both", expand=True, padx=6, pady=6)
-        self._themed_tk.append((grid, "bgframe"))
-        for i, (name, pal) in enumerate(BADASS_THEMES.items()):
-            btn = tk.Button(grid, text=name, font=(self.font_family, 8, "bold"),
-                            bg=pal["panel"], fg=pal["accent"], relief="flat",
-                            highlightthickness=2, highlightbackground=pal["border"],
-                            command=lambda n=name: self.apply_badass_theme(n))
-            btn.grid(row=i // 2, column=i % 2, sticky="ew", padx=4, pady=4, ipady=8)
-            grid.grid_columnconfigure(i % 2, weight=1)
-            self.theme_buttons[name] = btn
-
-    def _on_rate_change(self):
-        self._update_rate_label()
-        self._snapshot_cfg()
-
-    def _on_language_change(self):
-        self._retranslate()
-        self._snapshot_cfg()
-
-    def _on_url_edited(self):
-        self._bind_video_source(self.video_path.get(), self.video_url.get())
-        self._snapshot_cfg()
-
-    # -----------------------------------------------------------------------
-    # QUERY REFRESHER
-    # -----------------------------------------------------------------------
-    def _start_query_refresher(self):
-        if self._query_refresh_thread and self._query_refresh_thread.is_alive():
+    def add_url(self):
+        url = self.v_source.get().strip()
+        if not url:
             return
-        self._query_refresh_thread = threading.Thread(
-            target=self._query_refresher_loop, daemon=True)
-        self._query_refresh_thread.start()
-
-    def _query_refresher_loop(self):
-        first = True
-        while not self._closing and not self.stop_event.is_set():
-            delay = 900 if first else 3600
-            first = False
-            if self.stop_event.wait(delay):
-                break
-            if self._closing or self.stop_event.is_set():
-                break
-            try:
-                if not self.auto_refresh_queries.get():
-                    continue
-                cfg = self._get_cfg()
-                if not cfg.get("auto_refresh_queries", True):
-                    continue
-
-                random_cat_query = _pick_random_category_query()
-                prompt = (
-                    f"Generate 5 diverse YouTube search queries related to: "
-                    f"{random_cat_query}\n"
-                    "Each query 2-5 words. Return ONLY the queries, one per line, "
-                    "no numbering, no quotes, no explanation."
-                )
-                raw = self._call_ai_raw(prompt, cfg, max_tokens=200)
-                lines = []
-                if raw:
-                    for ln in raw.splitlines():
-                        ln = re.sub(r"^[\d\.\)\-\*\s]+", "", ln.strip()).strip('"').strip("'")
-                        if 2 <= len(ln) <= 80:
-                            lines.append(ln)
-                if lines:
-                    queries = lines[:6]
-
-                    def apply(q=queries):
-                        try:
-                            self.queries_text.delete("1.0", "end")
-                            self.queries_text.insert("1.0", "\n".join(q))
-                            self._snapshot_cfg()
-                        except Exception:
-                            pass
-                    self.after(0, apply)
-                    self._log(f"🔄 Refreshed queries (topic: {random_cat_query}): "
-                              f"{' | '.join(queries)}")
-                else:
-                    qs = _pick_fresh_queries(6)
-
-                    def apply2(q=qs):
-                        try:
-                            self.queries_text.delete("1.0", "end")
-                            self.queries_text.insert("1.0", "\n".join(q))
-                            self._snapshot_cfg()
-                        except Exception:
-                            pass
-                    self.after(0, apply2)
-                    self._log(f"🔄 Pool-refreshed queries: {' | '.join(qs)}")
-            except Exception as exc:
-                self._log(f"🔄 Query refresh error: {exc}")
-
-    # -----------------------------------------------------------------------
-    # LIBRARY / USED
-    # -----------------------------------------------------------------------
-    def _scan_library(self):
-        self.library = sorted(str(p) for p in LIB_DIR.glob("*")
-                              if p.suffix.lower() in VIDEO_EXTS)
-        vp = self.cfg.get("video_path", "")
-        if vp and os.path.isfile(vp) and vp not in self.library:
-            self.library.append(vp)
-
-    def _refresh_library(self):
-        def apply():
-            try:
-                self.lib_list.delete(0, "end")
-                for path in self.library:
-                    mark = "✔ " if self._is_video_used(path) else "• "
-                    self.lib_list.insert("end", mark + Path(path).name)
-            except Exception:
-                pass
-        try:
-            self.after(0, apply)
-        except Exception:
-            pass
-
-    def _on_library_select(self, _evt=None):
-        sel = self.lib_list.curselection()
-        if not sel or sel[0] >= len(self.library):
-            return
-        self._set_current_video(self.library[sel[0]])
-
-    def _pick_local_video(self):
-        path = filedialog.askopenfilename(
-            filetypes=[("Video", " ".join("*" + e for e in VIDEO_EXTS)),
-                       ("All", "*.*")])
-        if path:
-            self._set_current_video(path)
-
-    def _add_to_library(self):
-        path = filedialog.askopenfilename(
-            filetypes=[("Video", " ".join("*" + e for e in VIDEO_EXTS)),
-                       ("All", "*.*")])
-        if not path:
-            return
-        dest = LIB_DIR / Path(path).name
-        try:
-            if Path(path).resolve() != dest.resolve():
-                shutil.copy2(path, dest)
-            self._set_current_video(str(dest))
-            self._scan_library()
-            self._refresh_library()
-            self._log(f"➕ Library: {dest.name}")
-        except Exception as exc:
-            self._log(f"Library add failed: {exc}")
-
-    def _clear_library(self):
-        removed = 0
-        try:
-            for p in LIB_DIR.glob("*"):
-                if p.is_file():
-                    try:
-                        p.unlink()
-                        removed += 1
-                    except Exception:
-                        pass
-        except Exception as exc:
-            self._log(f"Clear library failed: {exc}")
-        self.library = []
-        vp = self.video_path.get()
-        if vp and str(LIB_DIR) in vp:
-            self._set_current_video("")
-        with self._rotation_lock:
-            self.used = {p for p in self.used if str(LIB_DIR) not in p}
-            save_json(USED_FILE, sorted(self.used))
-        self._update_used_count_ui()
-        self._refresh_library()
-        self._log(f"🗑️ Library cleared ({removed} file(s)).")
-
-    def _mark_path_used(self, path, vid=None):
-        digest = file_md5(path) if path and os.path.isfile(path) else ""
-        with self._rotation_lock:
-            if path:
-                self.used.add(path)
-            if digest:
-                self.used.add(f"md5:{digest}")
-            if vid:
-                self.used.add(f"vid:{vid}")
-            save_json(USED_FILE, sorted(self.used))
-        self._update_used_count_ui()
-        self._update_stats_ui()
-        self._refresh_library()
-
-    def _is_vid_used(self, vid):
-        with self._rotation_lock:
-            return f"vid:{vid}" in self.used
-
-    def _is_video_used(self, path):
-        if not path:
-            return False
-        digest = file_md5(path) if os.path.isfile(path) else ""
-        with self._rotation_lock:
-            if path in self.used:
-                return True
-            if digest and f"md5:{digest}" in self.used:
-                return True
-            if Path(path).name in {Path(p).name for p in self.used if not p.startswith(
-                    ("md5:", "vid:"))}:
-                return True
-        return False
-
-    def _clear_used(self):
-        with self._rotation_lock:
-            self.used.clear()
-            save_json(USED_FILE, [])
-        self.session_stats = {"used_skipped": 0, "posted": 0, "failed": 0,
-                              "videos_seen": 0}
-        self._update_used_count_ui()
-        self._update_stats_ui()
-        self._refresh_library()
-        self._log(self._t("msg_used_reset"))
-
-    # =======================================================================
-    # TRENDING / SEARCH / DOWNLOAD
-    # =======================================================================
-    def _fetch_trending_ids(self):
-        if requests:
-            ordered = []
-            if self._working_invidious:
-                ordered.append(self._working_invidious)
-            for b in INVIDIOUS_INSTANCES:
-                if b not in ordered:
-                    ordered.append(b)
-            for base in ordered:
-                if self.stop_event.is_set():
-                    return []
-                try:
-                    r = requests.get(f"{base}/api/v1/trending", timeout=(5, 10))
-                    if r.status_code >= 300:
-                        continue
-                    data = r.json()
-                    if not isinstance(data, list):
-                        continue
-                    ids = []
-                    for it in data[:30]:
-                        vid = it.get("videoId")
-                        length = it.get("lengthSeconds", 0) or 0
-                        if not vid or length < 15 or length > 3600:
-                            continue
-                        if it.get("liveNow"):
-                            continue
-                        if self._is_vid_used(vid):
-                            continue
-                        ids.append(vid)
-                    if ids:
-                        self._working_invidious = base
-                        self._log(f"   ✓ Trending (Invidious) → {len(ids)} candidate(s)")
-                        return ids
-                except Exception:
-                    continue
-
-            ordered = []
-            if self._working_piped:
-                ordered.append(self._working_piped)
-            for b in PIPED_INSTANCES:
-                if b not in ordered:
-                    ordered.append(b)
-            for base in ordered:
-                if self.stop_event.is_set():
-                    return []
-                try:
-                    r = requests.get(f"{base}/trending", params={"region": "US"},
-                                     timeout=(5, 10))
-                    if r.status_code >= 300:
-                        continue
-                    items = r.json().get("items") or []
-                    ids = []
-                    for it in items[:30]:
-                        url = it.get("url") or ""
-                        vid = url.rsplit("=", 1)[-1] if "=" in url else url.rsplit("/", 1)[-1]
-                        if re.fullmatch(r"[\w-]{6,20}", vid or ""):
-                            if self._is_vid_used(vid):
-                                continue
-                            ids.append(vid)
-                    if ids:
-                        self._working_piped = base
-                        self._log(f"   ✓ Trending (Piped) → {len(ids)} candidate(s)")
-                        return ids
-                except Exception:
-                    continue
-
-        ids = self._ytdlp_trending_ids()
-        if ids:
-            self._log(f"   ✓ Trending (yt-dlp) → {len(ids)} candidate(s)")
-            return ids
-        return []
-
-    def _ytdlp_trending_ids(self):
-        if not shutil.which("yt-dlp"):
-            return []
-        try:
-            self._set_activity("🔥 yt-dlp trending feed…")
-            cmd = [
-                "yt-dlp", "--no-warnings", "--flat-playlist",
-                "--socket-timeout", "8", "--print", "%(id)s",
-                "https://www.youtube.com/feed/trending",
-            ]
-            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               timeout=25)
-            if p.returncode == 0:
-                ids = []
-                for line in p.stdout.decode(errors="ignore").splitlines():
-                    line = line.strip()
-                    if re.fullmatch(r"[\w-]{6,20}", line) and not self._is_vid_used(line):
-                        ids.append(line)
-                return ids
-        except Exception as exc:
-            self._log(f"   yt-dlp trending error: {exc}")
-        return []
-
-    def _search_popular_ids(self, query="viral"):
-        if not requests:
-            return []
-        ordered = []
-        if self._working_invidious:
-            ordered.append(self._working_invidious)
-        for b in INVIDIOUS_INSTANCES:
-            if b not in ordered:
-                ordered.append(b)
-        for base in ordered:
-            if self.stop_event.is_set():
-                return []
-            try:
-                r = requests.get(
-                    f"{base}/api/v1/search",
-                    params={"q": query, "type": "video",
-                            "sort_by": "view_count", "date": "week"},
-                    timeout=(5, 10))
-                if r.status_code >= 300:
-                    continue
-                data = r.json()
-                if not isinstance(data, list):
-                    continue
-                ids = []
-                for it in data[:30]:
-                    vid = it.get("videoId")
-                    length = it.get("lengthSeconds", 0) or 0
-                    if not vid or length < 15 or length > 3600:
-                        continue
-                    if it.get("liveNow"):
-                        continue
-                    if self._is_vid_used(vid):
-                        continue
-                    ids.append(vid)
-                if ids:
-                    self._working_invidious = base
-                    self._log(f"   ✓ Popular search ({query}) → {len(ids)} candidate(s)")
-                    return ids
-            except Exception:
-                continue
-        return []
-
-    def _fetch_fresh_click(self):
-        self._snapshot_cfg()
-        cfg = self._get_cfg()
-        threading.Thread(
-            target=lambda: self._fetch_next_fresh_video_sync(cfg), daemon=True).start()
-
-    def _media_ok(self, path):
-        try:
-            p = subprocess.run(
-                ["ffprobe", "-v", "error", "-select_streams", "v:0",
-                 "-show_entries", "stream=codec_type", "-of", "csv=p=0", path],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
-            return p.returncode == 0 and b"video" in (p.stdout or b"")
-        except Exception:
-            return False
-
-    def _search_ids(self, query):
-        self._set_activity(f"🔍 Searching: {query}")
-        self._log(f"🔍 Search: {query}")
-        if requests:
-            inv_ordered = []
-            if self._working_invidious:
-                inv_ordered.append(self._working_invidious)
-            for b in INVIDIOUS_INSTANCES:
-                if b not in inv_ordered:
-                    inv_ordered.append(b)
-            for base in inv_ordered:
-                if self.stop_event.is_set():
-                    return []
-                try:
-                    host = base.split("//")[-1][:24]
-                    self._set_activity(f"🔍 Invidious ({host})…")
-                    r = requests.get(f"{base}/api/v1/search",
-                                     params={"q": query, "type": "video"},
-                                     timeout=(5, 9))
-                    if r.status_code >= 300:
-                        continue
-                    data = r.json()
-                    if not isinstance(data, list):
-                        continue
-                    ids = []
-                    for it in data[:20]:
-                        vid = it.get("videoId")
-                        length = it.get("lengthSeconds", 0) or 0
-                        if not vid or length < 15:
-                            continue
-                        if it.get("liveNow"):
-                            continue
-                        if self._is_vid_used(vid):
-                            continue
-                        ids.append(vid)
-                    if ids:
-                        self._working_invidious = base
-                        self._log(f"   ✓ Invidious → {len(ids)} candidate(s)")
-                        return ids
-                except Exception:
-                    continue
-
-            piped_ordered = []
-            if self._working_piped:
-                piped_ordered.append(self._working_piped)
-            for b in PIPED_INSTANCES:
-                if b not in piped_ordered:
-                    piped_ordered.append(b)
-            for base in piped_ordered:
-                if self.stop_event.is_set():
-                    return []
-                try:
-                    host = base.split("//")[-1][:24]
-                    self._set_activity(f"🔍 Piped ({host})…")
-                    r = requests.get(f"{base}/search",
-                                     params={"q": query, "filter": "videos"},
-                                     timeout=(5, 9))
-                    if r.status_code >= 300:
-                        continue
-                    items = r.json().get("items") or []
-                    ids = []
-                    for it in items[:20]:
-                        url = it.get("url") or ""
-                        vid = url.rsplit("=", 1)[-1] if "=" in url else url.rsplit("/", 1)[-1]
-                        if re.fullmatch(r"[\w-]{6,20}", vid or ""):
-                            if self._is_vid_used(vid):
-                                continue
-                            ids.append(vid)
-                    if ids:
-                        self._working_piped = base
-                        self._log(f"   ✓ Piped → {len(ids)} candidate(s)")
-                        return ids
-                except Exception:
-                    continue
-
-        if shutil.which("yt-dlp"):
-            self._set_activity("🔍 yt-dlp search…")
-            cmd = ["yt-dlp", "--no-warnings", "--no-playlist",
-                   "--socket-timeout", "8", "--flat-playlist",
-                   "--print", "%(id)s", f"ytsearch12:{query}"]
-            try:
-                p = subprocess.run(cmd, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, timeout=25)
-                if p.returncode == 0:
-                    ids = []
-                    for line in p.stdout.decode(errors="ignore").splitlines():
-                        line = line.strip()
-                        if re.fullmatch(r"[\w-]{6,20}", line) and not self._is_vid_used(line):
-                            ids.append(line)
-                    if ids:
-                        self._log(f"   ✓ yt-dlp → {len(ids)} candidate(s)")
-                        return ids
-            except subprocess.TimeoutExpired:
-                self._log("   yt-dlp search timed out.")
-            except Exception as exc:
-                self._log(f"   yt-dlp search error: {exc}")
-
-        self._log("   ❌ No candidates from any source.")
-        return []
-
-    def _stream_download(self, url, dest, headers=None, timeout=(8, 15),
-                         max_bytes=300 * 1024 * 1024):
-        if not requests:
-            return False
-        hdr = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
-        if headers:
-            hdr.update(headers)
-        t0 = time.time()
-        try:
-            with requests.get(url, headers=hdr, stream=True, timeout=timeout) as r:
-                r.raise_for_status()
-                total = int(r.headers.get("Content-Length") or 0)
-                got = 0
-                with open(dest, "wb") as fh:
-                    for chunk in r.iter_content(chunk_size=256 * 1024):
-                        if self.stop_event.is_set():
-                            return False
-                        if time.time() - t0 > 75:
-                            self._log("   ⏱ Download stalled (>75s) — aborting.")
-                            return False
-                        if not chunk:
-                            continue
-                        fh.write(chunk)
-                        got += len(chunk)
-                        if got > max_bytes:
-                            self._log("   ⚠ File too large — aborting.")
-                            return False
-                        if total > 0 and (got % (2 * 1024 * 1024) < 256 * 1024):
-                            pct = int(got * 100 / total)
-                            self._set_activity(f"⬇ Downloading {pct}% ({got // 1024} KB)")
-            return os.path.isfile(dest) and os.path.getsize(dest) > 40_000
-        except Exception as exc:
-            self._log(f"   stream error: {exc}")
-            return False
-
-    def _download_via_invidious(self, vid):
-        if not requests:
-            return None
-        dest = CACHE_DIR / f"src_{vid}.mp4"
-        ordered = []
-        if self._working_invidious:
-            ordered.append(self._working_invidious)
-        for b in INVIDIOUS_INSTANCES:
-            if b not in ordered:
-                ordered.append(b)
-        for base in ordered:
-            if self.stop_event.is_set():
-                return None
-            try:
-                host = base.split("//")[-1][:24]
-                self._set_activity(f"⬇ Invidious stream ({host})…")
-                r = requests.get(f"{base}/api/v1/videos/{vid}", timeout=(5, 10))
-                if r.status_code >= 300:
-                    continue
-                data = r.json()
-                streams = data.get("formatStreams") or []
-                mp4s = [s for s in streams
-                        if "mp4" in (s.get("container") or "").lower()
-                        or "mp4" in (s.get("encoding") or "").lower()]
-                candidates = mp4s or streams
-                if not candidates:
-                    continue
-
-                def res_num(s):
-                    res = str(s.get("resolution") or "720p")
-                    m = re.search(r"(\d+)", res)
-                    return int(m.group(1)) if m else 720
-
-                candidates.sort(key=lambda s: abs(res_num(s) - 720))
-                stream_url = candidates[0].get("url")
-                if not stream_url:
-                    continue
-                if self._stream_download(stream_url, dest) and self._media_ok(str(dest)):
-                    self._working_invidious = base
-                    return str(dest)
-                prox = stream_url + ("&local=true" if "?" in stream_url else "?local=true")
-                if self._stream_download(prox, dest) and self._media_ok(str(dest)):
-                    self._working_invidious = base
-                    return str(dest)
-            except Exception:
-                continue
-        return None
-
-    def _download_via_piped(self, vid):
-        if not requests:
-            return None
-        dest = CACHE_DIR / f"src_{vid}.mp4"
-        ordered = []
-        if self._working_piped:
-            ordered.append(self._working_piped)
-        for b in PIPED_INSTANCES:
-            if b not in ordered:
-                ordered.append(b)
-        for base in ordered:
-            if self.stop_event.is_set():
-                return None
-            try:
-                host = base.split("//")[-1][:24]
-                self._set_activity(f"⬇ Piped stream ({host})…")
-                r = requests.get(f"{base}/streams/{vid}", timeout=(5, 10))
-                if r.status_code >= 300:
-                    continue
-                data = r.json()
-                streams = data.get("videoStreams") or []
-                muxed = [s for s in streams if not s.get("videoOnly", False)
-                         and ("mp4" in (s.get("mimeType") or "").lower()
-                              or (s.get("format") or "").upper() == "MPEG_4")]
-                if not muxed:
-                    muxed = [s for s in streams if not s.get("videoOnly", False)]
-                if not muxed:
-                    continue
-                muxed.sort(key=lambda s: abs((s.get("height") or 720) - 720))
-                stream_url = muxed[0].get("url")
-                if not stream_url:
-                    continue
-                if self._stream_download(stream_url, dest) and self._media_ok(str(dest)):
-                    self._working_piped = base
-                    return str(dest)
-            except Exception:
-                continue
-        return None
-
-    def _download_via_ytdlp_fast(self, vid):
-        if not shutil.which("yt-dlp"):
-            return None
-        url = f"https://www.youtube.com/watch?v={vid}"
-        tpl = str(CACHE_DIR / f"src_{vid}.%(ext)s")
-        for old in CACHE_DIR.glob(f"src_{vid}.*"):
-            try:
-                old.unlink()
-            except Exception:
-                pass
-        attempts = [
-            ("default", "18/22/b[ext=mp4]/best"),
-            ("tv", "18/22/b[ext=mp4]/best"),
-            ("ios", "18/b[ext=mp4]/best"),
-        ]
-        rt, rt_path = pick_js_runtime()
-        for client, fmt in attempts:
-            if self.stop_event.is_set():
-                return None
-            self._set_activity(f"⬇ yt-dlp {vid[:11]} [{client}]…")
-            cmd = [
-                "yt-dlp", "--no-warnings", "--no-playlist", "--no-part",
-                "--socket-timeout", "8", "--retries", "1", "--fragment-retries", "1",
-                "--extractor-args", f"youtube:player_client={client}",
-                "-f", fmt, "-o", tpl, url,
-            ]
-            if rt and rt_path:
-                try:
-                    chk = subprocess.run(["yt-dlp", "--help"], stdout=subprocess.PIPE,
-                                         stderr=subprocess.PIPE, timeout=8)
-                    if b"--js-runtimes" in (chk.stdout or b""):
-                        cmd += ["--js-runtimes", f"{rt}:{rt_path}"]
-                except Exception:
-                    pass
-            try:
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                t0 = time.time()
-                while proc.poll() is None:
-                    if self.stop_event.is_set() or (time.time() - t0) > 45:
-                        proc.kill()
-                        self._log(f"   ⏱ yt-dlp [{client}] timed out/killed.")
-                        break
-                    time.sleep(0.4)
-                try:
-                    proc.communicate(timeout=3)
-                except Exception:
-                    pass
-            except Exception as exc:
-                self._log(f"   yt-dlp error: {exc}")
-                continue
-
-            found = sorted(
-                (f for f in CACHE_DIR.glob(f"src_{vid}.*")
-                 if f.suffix.lower() in VIDEO_EXTS),
-                key=lambda f: f.stat().st_size, reverse=True,
-            )
-            if found and found[0].stat().st_size > 40_000 and self._media_ok(str(found[0])):
-                return str(found[0])
-            for f in found:
-                try:
-                    f.unlink()
-                except Exception:
-                    pass
-        return None
-
-    def _download_video_by_id(self, vid):
-        path = self._download_via_ytdlp_fast(vid)
-        if path:
-            self._log(f"   ✓ yt-dlp MP4: {Path(path).name}")
-            self._prefetch_meta(vid, path)
-            return path
-        path = self._download_via_invidious(vid)
-        if path:
-            self._log(f"   ✓ Direct Invidious MP4: {Path(path).name}")
-            self._prefetch_meta(vid, path)
-            return path
-        path = self._download_via_piped(vid)
-        if path:
-            self._log(f"   ✓ Direct Piped MP4: {Path(path).name}")
-            self._prefetch_meta(vid, path)
-            return path
-        raise RuntimeError(f"all download methods failed for {vid}")
-
-    def _generate_local_fallback_video(self, reason="Fallback Reel"):
-        if not self._has_ffmpeg():
-            return None
-        out = CACHE_DIR / f"local_fallback_{int(time.time())}.mp4"
-        orient = self.orientation.get()
-        W, H = (720, 1280) if "720x1280" in orient else (
-            (1080, 1080) if "1:1" in orient else (720, 1280))
-        cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-f", "lavfi", "-i", f"testsrc2=size={W}x{H}:rate=30:duration=8",
-            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
-            "-shortest", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", str(out)
-        ]
-        try:
-            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
-            if p.returncode == 0 and out.exists() and out.stat().st_size > 20_000:
-                self._log(f"✅ Generated local fallback video ({reason}).")
-                return str(out)
-        except Exception as exc:
-            self._log(f"Local fallback video failed: {exc}")
-        return None
-
-    def _fetch_next_fresh_video_sync(self, cfg):
-        if self._media_busy.is_set():
-            self._log("⏳ Media busy — fetch skipped.")
-            return None
-        self._media_busy.set()
-        self.after(0, self.progress.start, 12)
-        try:
-            with self._internet_lock:
-                seen_vids = set()
-
-                manual_vid = extract_youtube_id(cfg.get("video_source_url", ""))
-                if manual_vid and not self._is_vid_used(manual_vid):
-                    try:
-                        self._set_activity(f"⬇ Downloading URL video {manual_vid}…")
-                        path = self._download_video_by_id(manual_vid)
-                        self._log(f"✅ Downloaded {Path(path).name}")
-                        self._apply_video_selection(
-                            path, f"https://www.youtube.com/watch?v={manual_vid}")
-                        return path
-                    except Exception as exc:
-                        self._log(f"   manual URL failed: {exc}")
-
-                self._set_activity("🔥 Finding trending videos…")
-                self._log("🔥 Fetching trending videos…")
-                trending_ids = self._fetch_trending_ids()
-                trending_ids = [v for v in trending_ids if v not in seen_vids]
-                seen_vids.update(trending_ids)
-                if trending_ids:
-                    random.shuffle(trending_ids)
-                    for vid in trending_ids[:5]:
-                        if self.stop_event.is_set():
-                            return None
-                        try:
-                            path = self._download_video_by_id(vid)
-                        except Exception as exc:
-                            self._log(f"   ❌ {vid}: {exc}")
-                            continue
-                        if self._is_video_used(path):
-                            self._note_duplicate_skip(f"{vid} (file)")
-                            continue
-                        if self._is_vid_used(vid):
-                            self._note_duplicate_skip(vid)
-                            continue
-                        self._log(f"✅ Trending downloaded: {Path(path).name}")
-                        self._apply_video_selection(
-                            path, f"https://www.youtube.com/watch?v={vid}")
-                        self._set_activity(f"✅ Trending: {vid}")
-                        return path
-
-                self._set_activity("📈 Popular videos…")
-                popular_ids = self._search_popular_ids("viral")
-                popular_ids = [v for v in popular_ids if v not in seen_vids]
-                seen_vids.update(popular_ids)
-                if popular_ids:
-                    random.shuffle(popular_ids)
-                    for vid in popular_ids[:4]:
-                        if self.stop_event.is_set():
-                            return None
-                        try:
-                            path = self._download_video_by_id(vid)
-                        except Exception as exc:
-                            self._log(f"   ❌ {vid}: {exc}")
-                            continue
-                        if self._is_video_used(path):
-                            self._note_duplicate_skip(f"{vid} (file)")
-                            continue
-                        if self._is_vid_used(vid):
-                            self._note_duplicate_skip(vid)
-                            continue
-                        self._log(f"✅ Popular: {Path(path).name}")
-                        self._apply_video_selection(
-                            path, f"https://www.youtube.com/watch?v={vid}")
-                        return path
-
-                queries = list(cfg.get("search_queries") or [])
-                if not queries:
-                    queries = _pick_fresh_queries(6)
-                if not cfg.get("auto_rotate_queries", True):
-                    queries = queries[:1]
-                random.shuffle(queries)
-                for q in queries[:4]:
-                    if self.stop_event.is_set():
-                        return None
-                    ids = [i for i in self._search_ids(q) if i not in seen_vids]
-                    seen_vids.update(ids)
-                    if not ids:
-                        continue
-                    random.shuffle(ids)
-                    for vid in ids[:4]:
-                        if self.stop_event.is_set():
-                            return None
-                        try:
-                            path = self._download_video_by_id(vid)
-                        except Exception as exc:
-                            self._log(f"   ❌ {vid}: {exc}")
-                            continue
-                        if self._is_video_used(path):
-                            self._note_duplicate_skip(f"{vid} (file)")
-                            continue
-                        if self._is_vid_used(vid):
-                            self._note_duplicate_skip(vid)
-                            continue
-                        self._log(f"✅ Downloaded {Path(path).name}")
-                        self._apply_video_selection(
-                            path, f"https://www.youtube.com/watch?v={vid}")
-                        self._set_activity(f"✅ Ready: {vid}")
-                        return path
-
-                self._log("⚠️ Trying fallback video pool…")
-                pool = list(FALLBACK_VIDEOS)
-                random.shuffle(pool)
-                for vid, title in pool:
-                    if self.stop_event.is_set():
-                        return None
-                    if self._is_vid_used(vid):
-                        self._note_duplicate_skip(f"{vid} (fallback)")
-                        continue
-                    try:
-                        self._set_activity(f"⬇ Fallback: {title}…")
-                        path = self._download_video_by_id(vid)
-                    except Exception as exc:
-                        self._log(f"   fallback {vid}: {exc}")
-                        continue
-                    if self._is_video_used(path):
-                        self._note_duplicate_skip(f"{title} (file)")
-                        continue
-                    self._apply_video_selection(
-                        path, f"https://www.youtube.com/watch?v={vid}")
-                    self._log(f"✅ Fallback: {title}")
-                    return path
-
-                self._log("⚠️ All online sources failed — generating local fallback reel.")
-                local_fb = self._generate_local_fallback_video("offline fallback")
-                if local_fb:
-                    self._apply_video_selection(local_fb)
-                    return local_fb
-                self._log("❌ No fresh video found.")
-                self._set_activity("❌ No video found")
-                return None
-        finally:
-            self._media_busy.clear()
-            self.after(0, self.progress.stop)
-
-    def _fetch_news_article(self):
-        url = self.news_url.get().strip()
-        if not url or not requests:
-            return
-
-        def worker():
-            try:
-                r = requests.get(url, timeout=(5, 20),
-                                 headers={"User-Agent": "Mozilla/5.0 SocialSlap"})
-                r.raise_for_status()
-                html = re.sub(r"(?is)<(script|style|nav|footer).*?</\1>", " ", r.text)
-                blocks = re.findall(r"(?is)<p[^>]*>(.*?)</p>", html)
-                text = " ".join(re.sub(r"(?s)<[^>]+>", " ", b) for b in blocks)
-                text = re.sub(r"\s+", " ", text).strip()
-                if text:
-                    self._log(f"📰 Article loaded ({len(text)} chars).")
-                    self.after(0, lambda: self.topic.set(text[:300]))
-            except Exception as exc:
-                self._log(f"📰 Article error: {exc}")
-        threading.Thread(target=worker, daemon=True).start()
-
-    # -----------------------------------------------------------------------
-    # MANUAL QUERY SEARCH
-    # -----------------------------------------------------------------------
-    def _manual_search_click(self):
-        q = self.manual_query.get().strip()
-        if not q:
-            self._log("⚠️ Enter a manual query first.")
-            self._set_activity("⚠️ Enter a manual query")
-            return
-        if self._media_busy.is_set():
-            self._log("⏳ Media busy — try again in a moment.")
-            return
-        self._snapshot_cfg()
-        cfg = self._get_cfg()
-        threading.Thread(target=self._manual_search_worker,
-                         args=(q, cfg), daemon=True).start()
-
-    def _manual_search_worker(self, query, cfg):
-        if self._media_busy.is_set():
-            return
-        self._media_busy.set()
-        self.after(0, self.progress.start, 12)
-        try:
-            self._set_activity(f"🔍 Manual search: {query}")
-            self._log(f"🔍 Manual query: {query}")
-
-            ids = self._search_ids(query)
-            used_ai_fallback = False
-
-            if not ids:
-                self._log(f"   ℹ️ No unused results for '{query}' — asking AI for a query…")
-                self._set_activity("🧠 AI generating fallback query…")
-                ai_query = ""
-                try:
-                    ai_query = self._ai_generate_topic_sync(cfg)
-                except Exception as exc:
-                    self._log(f"   ⚠️ AI query generation failed: {exc}")
-                if ai_query:
-                    self._log(f"🧠 AI query: {ai_query}")
-                    try:
-                        self.after(0, lambda q=ai_query: self.manual_query.set(q))
-                    except Exception:
-                        pass
-                    ids = self._search_ids(ai_query)
-                    used_ai_fallback = True
-
-            if not ids:
-                self._log("❌ No usable results even after AI fallback.")
-                self._set_activity("❌ No results")
-                return
-
-            for vid in ids[:5]:
-                if self.stop_event.is_set():
-                    return
-                try:
-                    self._set_activity(f"⬇ Downloading {vid[:11]}…")
-                    path = self._download_video_by_id(vid)
-                    if not path:
-                        continue
-                    if self._is_video_used(path) or self._is_vid_used(vid):
-                        self._note_duplicate_skip(vid)
-                        continue
-                    self._apply_video_selection(
-                        path, f"https://www.youtube.com/watch?v={vid}")
-                    src_note = " (via AI fallback)" if used_ai_fallback else ""
-                    self._log(f"✅ Downloaded {Path(path).name}{src_note}")
-                    self._set_activity(f"✅ Ready: {vid}")
-                    return
-                except Exception as exc:
-                    self._log(f"   ❌ {vid}: {exc}")
-                    continue
-
-            self._log("❌ Could not download any video from results.")
-            self._set_activity("❌ Download failed")
-        finally:
-            self._media_busy.clear()
-            self.after(0, self.progress.stop)
-
-    # -----------------------------------------------------------------------
-    # AI
-    # -----------------------------------------------------------------------
-    def _on_provider_change(self, _evt=None, force_defaults=False):
-        prov = self.provider.get()
-        if force_defaults:
-            self._provider_prev = prov
-            models = AI_MODELS.get(prov, ["default"])
-            try:
-                self.model_box.configure(values=models)
-            except Exception:
-                pass
-        elif self._provider_prev != prov:
-            self.base_url.set(AI_DEFAULT_BASE.get(prov, ""))
-            models = AI_MODELS.get(prov, ["default"])
-            try:
-                self.model_box.configure(values=models)
-            except Exception:
-                pass
-            if self.ai_model.get() not in models:
-                self.ai_model.set(models[0])
-            self._provider_prev = prov
-        self.ai_mode_badge.set(
-            "🧠 LOCAL" if prov.startswith("Ollama") else f"☁️ {prov.upper()}")
-        self._snapshot_cfg()
-
-    def _list_models_click(self):
-        self._snapshot_cfg()
-        cfg = self._get_cfg()
-        threading.Thread(target=self._list_models_worker, args=(cfg,), daemon=True).start()
-
-    def _list_models_worker(self, cfg):
-        if not requests:
-            return
-        prov = cfg.get("ai_provider", "Ollama (native)")
-        base = norm_base(cfg.get("ai_base_url", ""))
-        key = cfg.get("ai_api_key", "")
-        names = []
-        try:
-            if prov.startswith("Ollama"):
-                r = requests.get(f"{base}/api/tags", timeout=(3, 12))
-                r.raise_for_status()
-                names = [m.get("name") for m in r.json().get("models", []) if m.get("name")]
-            elif prov == "Anthropic":
-                r = requests.get(f"{base}/models",
-                                 headers={"x-api-key": key,
-                                          "anthropic-version": "2023-06-01"},
-                                 timeout=(3, 12))
-                r.raise_for_status()
-                names = [m["id"] for m in r.json().get("data", []) if m.get("id")]
-            elif prov == "Google Gemini":
-                r = requests.get(f"{base}/v1beta/models", params={"key": key},
-                                 timeout=(3, 12))
-                r.raise_for_status()
-                names = [m["name"].replace("models/", "") for m in r.json().get("models", [])
-                         if m.get("name")]
-            else:
-                hdr = {"Authorization": f"Bearer {key}"} if key else {}
-                r = requests.get(f"{base}/models", headers=hdr, timeout=(3, 12))
-                r.raise_for_status()
-                names = [m["id"] for m in r.json().get("data", []) if m.get("id")]
-        except Exception as exc:
-            self._log(f"🔍 List models failed: {exc}")
-            return
-        names = list(dict.fromkeys(names))
-        if not names:
-            self._log("🔍 No models returned.")
-            return
-        self._log(f"🔍 {len(names)} model(s) found.")
-
-        def apply():
-            try:
-                self.model_box.configure(values=names)
-                if self.ai_model.get() not in names:
-                    self.ai_model.set(names[0])
-                self._snapshot_cfg()
-            except Exception:
-                pass
-        self.after(0, apply)
-
-    def _call_ai_raw(self, prompt, cfg, max_tokens=400):
-        if not requests:
-            return ""
-        prov = cfg.get("ai_provider", "Ollama (native)")
-        base = norm_base(cfg.get("ai_base_url", ""))
-        key = cfg.get("ai_api_key", "")
-        model = cfg.get("ai_model", "")
-
-        if prov.startswith("Ollama"):
-            try:
-                r = requests.post(
-                    f"{base}/api/chat",
-                    json={"model": model,
-                          "messages": [{"role": "user", "content": prompt}],
-                          "stream": False,
-                          "options": {"num_predict": max_tokens}},
-                    timeout=(4, 90))
-                r.raise_for_status()
-                msg = (r.json().get("message") or {}).get("content")
-                if msg:
-                    return msg.strip()
-            except Exception as exc:
-                self._log(f"🧠 Ollama chat error: {exc}")
-            try:
-                r = requests.post(
-                    f"{base}/api/generate",
-                    json={"model": model, "prompt": prompt, "stream": False,
-                          "options": {"num_predict": max_tokens}},
-                    timeout=(4, 90))
-                r.raise_for_status()
-                return (r.json().get("response") or "").strip()
-            except Exception:
-                return ""
-
-        if prov == "Anthropic":
-            if not key:
-                return ""
-            try:
-                r = requests.post(
-                    f"{base}/messages",
-                    headers={"x-api-key": key,
-                             "anthropic-version": "2023-06-01",
-                             "content-type": "application/json"},
-                    json={"model": model, "max_tokens": max_tokens,
-                          "messages": [{"role": "user", "content": prompt}]},
-                    timeout=(4, 90))
-                r.raise_for_status()
-                for p in r.json().get("content") or []:
-                    if p.get("type") == "text" and p.get("text"):
-                        return p["text"].strip()
-                return ""
-            except Exception as exc:
-                self._log(f"🧠 Anthropic error: {exc}")
-                return ""
-
-        if prov == "Google Gemini":
-            if not key:
-                return ""
-            try:
-                url = f"{base}/v1beta/models/{model}:generateContent"
-                r = requests.post(
-                    url, params={"key": key},
-                    json={"contents": [{"parts": [{"text": prompt}]}],
-                          "generationConfig": {"maxOutputTokens": max_tokens}},
-                    timeout=(4, 90))
-                r.raise_for_status()
-                cands = r.json().get("candidates") or []
-                if cands:
-                    parts = (cands[0].get("content") or {}).get("parts") or []
-                    for p in parts:
-                        if p.get("text"):
-                            return p["text"].strip()
-                return ""
-            except Exception as exc:
-                self._log(f"🧠 Gemini error: {exc}")
-                return ""
-
-        if not key and prov != "Custom OpenAI-compatible":
-            return ""
-        try:
-            hdr = {"Authorization": f"Bearer {key}"} if key else {}
-            r = requests.post(
-                f"{base}/chat/completions", headers=hdr,
-                json={"model": model, "max_tokens": max_tokens,
-                      "messages": [{"role": "user", "content": prompt}]},
-                timeout=(4, 90))
-            r.raise_for_status()
-            choices = r.json().get("choices") or []
-            if choices:
-                return ((choices[0].get("message") or {}).get("content") or "").strip()
-            return ""
-        except Exception as exc:
-            self._log(f"🧠 AI error ({prov}): {exc}")
-            return ""
-
-    def _ai_pick_topic_click(self):
-        self._snapshot_cfg()
-        cfg = self._get_cfg()
-        path = self.video_path.get()
-
-        def worker():
-            self._set_activity("🧠 Reading the video…")
-            meta = self._video_meta(path) if cfg.get("match_video_text", True) else {}
-            topic = self._topic_from_meta(meta) if meta else ""
-            if topic:
-                self.after(0, lambda: self.topic.set(topic))
-                self._log(f"🎯 Topic from video: {topic}")
-                self._set_activity(f"🎯 Topic: {topic}")
-                self._snapshot_cfg()
-                return
-            block = self._context_block(meta, desc_limit=200, transcript_limit=600)
-            prompt = (
-                f"{block}\n"
-                "Suggest ONE short topic phrase (3-8 words) for this video. "
-                "Return ONLY the phrase, no quotes, no explanation."
-                if block else
-                "Suggest ONE viral, trending social-media video topic right now. "
-                "Return ONLY the topic as a short phrase (3-8 words), no quotes."
-            )
-            raw = self._call_ai_raw(prompt, cfg, max_tokens=40) or ""
-            topic = raw.strip().strip('"').strip("'").splitlines()[0][:80] if raw else ""
-            if not topic:
-                topic = _pick_random_category_query()
-            self.after(0, lambda: self.topic.set(topic))
-            self._log(f"🎯 Topic: {topic}")
-            self._set_activity(f"🎯 Topic: {topic}")
-            self._snapshot_cfg()
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _ai_generate_queries_click(self):
-        self._snapshot_cfg()
-        cfg = self._get_cfg()
-
-        def worker():
-            self._set_activity("🧠 AI generating search queries…")
-            topic = cfg.get("topic", "") if cfg.get("use_topic", True) else ""
-            if not topic and cfg.get("match_video_text", True):
-                topic = self._topic_from_meta(self._video_meta(self.video_path.get()))
-            if not topic:
-                topic = _pick_random_category_query()
-            prompt = (
-                f"Generate 5 diverse YouTube search queries about: {topic}\n"
-                "Each query 2-5 words. Return ONLY the queries, one per line, "
-                "no numbering, no quotes, no explanation."
-            )
-            raw = self._call_ai_raw(prompt, cfg, max_tokens=200)
-            lines = []
-            if raw:
-                for ln in raw.splitlines():
-                    ln = re.sub(r"^[\d\.\)\-\*\s]+", "", ln.strip()).strip('"').strip("'")
-                    if 2 <= len(ln) <= 80:
-                        lines.append(ln)
-            if not lines:
-                lines = _pick_fresh_queries(6)
-            queries = lines[:6]
-
-            def apply():
-                self.queries_text.delete("1.0", "end")
-                self.queries_text.insert("1.0", "\n".join(queries))
-                self._snapshot_cfg()
-            self.after(0, apply)
-            self._log(f"🧠 Queries: {' | '.join(queries)}")
-            self._set_activity(f"🧠 {len(queries)} queries set")
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _ai_generate_topic_sync(self, cfg):
-        path = self.video_path.get()
-        if cfg.get("match_video_text", True) and path:
-            topic = self._topic_from_meta(self._video_meta(path))
-            if topic:
-                return topic
-        prompt = (
-            "Suggest ONE viral, trending social-media video topic right now. "
-            "Return ONLY the topic as a short phrase (3-8 words), no quotes, no explanation."
+        self.queue_files.append(Path("url:" + url))
+        self._refresh_queue()
+        self.log("Queued URL " + url)
+        self.v_source.set("")
+
+    def add_files(self):
+        paths = filedialog.askopenfilenames(
+            title="Add videos",
+            filetypes=[("Video", "*.mp4 *.mov *.mkv *.webm *.avi"), ("All", "*.*")],
         )
-        raw = self._call_ai_raw(prompt, cfg, max_tokens=40) or ""
-        topic = raw.strip().strip('"').strip("'").splitlines()[0][:80] if raw else ""
-        return topic or _pick_random_category_query()
+        for p in paths:
+            path = Path(p).resolve()
+            self.queue_files.append(path)
+            self.log("Queued file " + path.name)
+        self._refresh_queue()
 
-    def _ai_generate_heading(self, cfg, topic, cue, meta=None):
-        meta = meta or {}
-        block = self._context_block(meta, desc_limit=200, transcript_limit=500)
-        subject = topic or self._clean_title(meta.get("title") or "") or cue
-        prompt = (
-            (f"{block}\n" if block else "")
-            + f"Write a short punchy social-media HEADING (max 8 words) about: "
-              f"{subject}. Base it on the video. No hashtags, no quotes, no emoji. "
-              "Just the heading."
-        )
-        raw = self._call_ai_raw(prompt, cfg, max_tokens=40) or ""
-        heading = raw.strip().strip('"').strip("'").splitlines()[0][:90] if raw else ""
-        if heading and meta and not self._matches_video(heading, meta, need=1):
-            heading = ""
-        return heading or self._clean_title(meta.get("title") or "") or subject or "Viral Spotlight"
+    def remove_selected(self):
+        for idx in reversed(self.lst_queue.curselection()):
+            self.log("Removed " + self.queue_files[idx].name)
+            del self.queue_files[idx]
+        self._refresh_queue()
 
-    def _ai_generate_caption(self, cfg, topic, heading, cue, meta=None):
-        meta = meta or {}
-        extra = ""
+    def clear_queue(self):
+        self.queue_files.clear()
+        self._refresh_queue()
+
+    # ---- overlay ----
+
+    def burn_overlay(self, video: Path, text: str) -> Path:
+        probe = _ffprobe_ok(video) or {}
+        streams = [s for s in probe.get("streams", []) if s.get("codec_type") == "video"]
+        w = streams[0].get("width", 720) if streams else 720
+        h = streams[0].get("height", 1280) if streams else 1280
+        fontsize = max(20, int(w / 22))
+        tmp = Path(tempfile.gettempdir()) / ("slap_" + video.stem + ".png")
+        img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
         try:
-            extra = self.instructions_text.get("1.0", "end").strip()
+            font = ImageFont.truetype("DejaVuSans-Bold.ttf", fontsize)
         except Exception:
-            pass
-
-        block = self._context_block(meta, desc_limit=400, transcript_limit=1200)
-        subject = topic or heading or self._clean_title(meta.get("title") or "") or cue \
-            or "a viral clip"
-
-        if block:
-            prompt = (
-                "You are writing a caption for this specific video. Here is what "
-                "the video actually contains:\n"
-                f"{block}\n\n"
-                f"Subject: {subject}\n"
-                f"Heading: {heading}\n"
-                "Rules: describe the concrete content above — what happens, what is "
-                "said, what is shown. Stay on the same subject as the heading. "
-                "2-3 short sentences. No hashtags. No URLs. No quotes. "
-                "No generic filler like 'amazing moment'.\n"
-                f"Language: {cfg.get('language', 'English')}. {extra}"
-            )
-        else:
-            prompt = (
-                f"Write a punchy social media caption about: {subject}.\n"
-                f"Heading: {heading}\n"
-                "Rules: 2-3 short sentences. No hashtags. No URLs. No quotes. "
-                f"Language: {cfg.get('language', 'English')}. {extra}"
-            )
-        raw = self._call_ai_raw(prompt, cfg, max_tokens=200) or ""
-        body = raw.strip().strip('"').strip("'") if raw else ""
-        if body and meta and not self._matches_video(body, meta, need=2):
-            self._log("   ℹ️ AI caption drifted off-topic — using the video's own text.")
-            body = ""
-        return body or self._caption_from_meta(meta, cue, heading) \
-            or f"Watch this amazing moment: {subject}!"
-
-    def _ai_tool_enhance(self, mode):
-        self._snapshot_cfg()
-        cfg = self._get_cfg()
-        body = self._get_caption()
-        if not body and mode != "caption":
-            return
-
-        def worker():
-            if mode == "caption":
-                use_topic = bool(cfg.get("use_topic", True))
-                use_heading = bool(cfg.get("use_heading", True))
-                path = self.video_path.get()
-                meta = self._video_meta(path) if cfg.get("match_video_text", True) else {}
-                topic = cfg.get("topic", "") if use_topic else ""
-                if use_topic and not topic:
-                    topic = self._topic_from_meta(meta)
-                heading = cfg.get("video_heading", "") if use_heading else ""
-                if use_heading and not heading:
-                    heading = self._clean_title(meta.get("title") or "")
-                cue = self._extract_video_cue(path) if path else ""
-                text = self._ai_generate_caption(cfg, topic, heading, cue, meta)
-                if text and use_heading:
-                    text = self._ensure_caption_matches_heading(text, heading)
-                if text:
-                    self._set_caption(text)
-                    self._log("✍️ AI caption written.")
-                return
-            if mode == "polish":
-                meta = self._video_meta(self.video_path.get()) \
-                    if cfg.get("match_video_text", True) else {}
-                ctx = ""
-                if meta.get("title"):
-                    ctx = f"\nStay on this video: {meta['title']}."
-                heading = self.video_heading.get().strip() \
-                    if cfg.get("use_heading", True) else ""
-                if heading:
-                    ctx += f"\nKeep it consistent with the heading: {heading}."
-                text = self._call_ai_raw(
-                    f"Rewrite this caption tighter and punchier. Keep the meaning and "
-                    f"stay faithful to the video:\n\n{body}{ctx}", cfg, 200)
-                if text and not text.startswith("⚠️"):
-                    if heading:
-                        text = self._ensure_caption_matches_heading(text, heading)
-                    self._set_caption(text)
-                    self._log("💎 Caption polished.")
-                return
-            if mode == "hashtags":
-                count = max(1, min(12, int(cfg.get("hashtag_count", 5))))
-                match = bool(cfg.get("match_video_text", True))
-                meta = self._video_meta(self.video_path.get()) if match else {}
-                clean = self._strip_hashtags(body)
-                topic = cfg.get("topic", "") if cfg.get("use_topic", True) else ""
-                heading = cfg.get("video_heading", "") \
-                    if cfg.get("use_heading", True) else ""
-                tags = []
-                if match:
-                    tags += self._tags_from_meta(meta, count)
-                tags += self._ai_generate_hashtags(cfg, heading, clean, topic,
-                                                   self._guess_stance(clean), count, meta)
-                if len(tags) < count:
-                    tags += self._default_hashtags(topic or heading or meta.get("title"))
-                tags = list(dict.fromkeys(tags))[:count]
-                self._set_caption(self._insert_hashtags(clean, tags))
-                self._log(f"🏷️ {len(tags)} hashtags added.")
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _extract_hashtags(self, text):
-        return re.findall(r"#[\w]{2,30}", text or "")
-
-    def _strip_hashtags(self, text):
-        out = []
-        for line in (text or "").splitlines():
-            cleaned = re.sub(r"(?<!\S)#[\w]{2,30}(?!\S)", "", line)
-            cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
-            out.append(cleaned)
-        return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
-
-    def _strip_url_lines(self, text):
-        keep = []
-        for line in (text or "").splitlines():
-            s = line.strip()
-            if s.startswith(("🎥 Video:", "📰 More Info:", "📰 News:", "🔗")):
-                continue
-            keep.append(line)
-        return "\n".join(keep).strip()
-
-    def _default_hashtags(self, topic, stance="neutral"):
-        base = ["#viral", "#trending", "#reels", "#fyp", "#shorts", "#explore"]
-        words = re.findall(r"[A-Za-z]{5,}", (topic or "").lower())[:4]
-        tags = ["#" + w for w in words] + base
-        if stance == "hype":
-            tags = ["#mustwatch"] + tags
-        if stance == "howto":
-            tags = ["#howto"] + tags
-        seen, out = set(), []
-        for t in tags:
-            if t.lower() not in seen:
-                seen.add(t.lower())
-                out.append(t)
-        return out
-
-    def _guess_stance(self, text):
-        t = (text or "").lower()
-        if any(w in t for w in ("wow", "insane", "huge", "breaking", "shock", "unbelievable")):
-            return "hype"
-        if any(w in t for w in ("how to", "guide", "tips", "tutorial")):
-            return "howto"
-        return "neutral"
-
-    def _ai_generate_hashtags(self, cfg, heading, text, topic, stance, count, meta=None):
-        meta = meta or {}
-        block = self._context_block(meta, desc_limit=220, transcript_limit=500)
-        prompt = (
-            f"Return exactly {count} lowercase hashtags for this post. "
-            "Space separated, each starting with #, no prose, no punctuation. "
-            "Every hashtag must come from the video's actual subject matter.\n"
-            f"{block}\n"
-            f"Stance: {stance}\nHeading: {heading}\nTopic: {topic}\nBody: {text[:400]}"
-        )
-        raw = self._call_ai_raw(prompt, cfg, max_tokens=110)
-        if not raw:
-            return []
-        tags = []
-        for tok in raw.split():
-            tok = re.sub(r"[^\w#]", "", tok.strip())
-            if not tok.startswith("#"):
-                tok = "#" + tok.lstrip("#")
-            if len(tok) > 2 and tok.lower() not in [t.lower() for t in tags]:
-                tags.append(tok)
-            if len(tags) >= count:
-                break
-        return tags
-
-    def _insert_hashtags(self, text, tags):
-        block = " ".join(tags)
-        if not block:
-            return text
-        lines = (text or "").splitlines()
-        idx = None
-        for i, ln in enumerate(lines):
-            if ln.strip().startswith(("🎥 Video:", "📰 More Info:", "📰 News:", "🔗")) \
-                    or "http" in ln:
-                idx = i
-                break
-        if idx is None:
-            return (text.rstrip() + "\n\n" + block).strip()
-        before = "\n".join(lines[:idx]).rstrip()
-        after = "\n".join(lines[idx:]).strip()
-        return (before + "\n\n" + block + "\n\n" + after).strip()
-
-    # -----------------------------------------------------------------------
-    # CAPTION FINALISATION
-    # -----------------------------------------------------------------------
-    def _finalize_caption(self, base_caption, cfg, platform, heading, topic, meta=None):
-        meta = meta or {}
-        match = bool(cfg.get("match_video_text", True))
-        limit = PLATFORM_LIMITS.get(platform, {}).get("chars", 1000)
-        count = max(1, min(12, int(cfg.get("hashtag_count", 5))))
-        existing_tags = self._extract_hashtags(base_caption)
-        text = self._strip_hashtags(base_caption or "")
-        text = self._strip_url_lines(text)
-
-        url_block = []
-        inc_video = bool(cfg.get("include_video_url", False))
-        inc_news = bool(cfg.get("include_news_url", False))
-        video_url_val = cfg.get("video_source_url", "").strip()
-        news_url_val = cfg.get("news_article_url", "").strip()
-        if inc_video and video_url_val:
-            url_block.append(f"🎥 Video: {video_url_val}")
-        if inc_news and news_url_val:
-            url_block.append(f"📰 More Info: {news_url_val}")
-
-        if url_block:
-            url_chars = len("\n".join(url_block))
-            if url_chars + 20 >= limit:
-                self._log(f"⚠️ URL block too long for {platform} — skipping URLs in caption.")
-                url_block = []
-
-        tags = list(existing_tags)
-        auto_tags = bool(cfg.get("auto_ai_hashtags", True))
-        if auto_tags and len(tags) < count:
-            need = count - len(tags)
-            meta_tags = self._tags_from_meta(meta, need * 3) if match else []
-            candidates = list(meta_tags)
-            candidates += self._ai_generate_hashtags(
-                cfg, heading, text, topic,
-                self._guess_stance(f"{heading} {topic} {text}"), need * 2, meta)
-            candidates += self._default_hashtags(topic or heading or meta.get("title"))
-
-            hay = self._meta_haystack(meta) if match else ""
-            seen = {t.lower() for t in tags}
-
-            for t in candidates:
-                if len(tags) >= count:
-                    break
-                core = t.lstrip("#").lower()
-                if not core or t.lower() in seen:
-                    continue
-                if match and hay and core not in hay:
-                    continue
-                seen.add(t.lower())
-                tags.append(t)
-
-            for t in candidates:
-                if len(tags) >= count:
-                    break
-                if t.lower() in seen:
-                    continue
-                seen.add(t.lower())
-                tags.append(t)
-
-        hashtag_line = " ".join(tags) if tags else ""
-        url_reserve = len("\n".join(url_block)) + 2 if url_block else 0
-        hashtag_reserve = len(hashtag_line) + 2 if hashtag_line else 0
-        body_limit = max(20, limit - url_reserve - hashtag_reserve)
-        body = text if len(text) <= body_limit else clip_text(text, body_limit)
-
-        parts = [body.rstrip()]
-        if hashtag_line:
-            parts.append(hashtag_line)
-        if url_block:
-            parts.append("\n".join(url_block))
-        return clip_text("\n\n".join(p for p in parts if p), limit)
-
-    def _extract_video_cue(self, path):
-        return Path(path).stem.replace("_", " ").replace("-", " ")[:60]
-
-    def _get_caption(self):
-        try:
-            return self.post_text.get("1.0", "end").strip()
-        except Exception:
-            return ""
-
-    def _set_caption(self, text):
-        def apply():
-            try:
-                self.post_text.delete("1.0", "end")
-                self.post_text.insert("1.0", text)
-            except Exception:
-                pass
-        self.after(0, apply)
-
-    def _on_caption_modified(self, _evt=None):
-        try:
-            self.post_text.edit_modified(False)
-        except Exception:
-            pass
-        if self._preview_job:
-            try:
-                self.after_cancel(self._preview_job)
-            except Exception:
-                pass
-
-        def update():
-            try:
-                self.char_label.configure(text=str(len(self._get_caption())))
-            except Exception:
-                pass
-        self._preview_job = self.after(400, update)
-
-    def _tool_ai_caption(self):
-        self._ai_tool_enhance("caption")
-
-    def _tool_polish(self):
-        self._ai_tool_enhance("polish")
-
-    def _tool_hashtags(self):
-        self._ai_tool_enhance("hashtags")
-
-    def _tool_clear_caption(self):
-        self._set_caption("")
-
-    # -----------------------------------------------------------------------
-    # RENDER / CACHE / NORMALISE
-    # -----------------------------------------------------------------------
-    def _render_signature(self, cfg, source, overlay):
-        raw = "|".join([
-            source, file_sig(source), str(cfg.get("video_target")),
-            str(cfg.get("video_orientation")), overlay,
-            f"{int(bool(cfg.get('include_video_url')))}:"
-            f"{int(bool(cfg.get('include_news_url')))}",
-            "ov1" if overlay else "ov0",
-        ])
-        sig_hash = hashlib.md5(raw.encode()).hexdigest()[:12]
-        return file_md5(source)[:10] + "_" + sig_hash
-
-    def _cached_render(self, sig):
-        path = CACHE_DIR / f"reel_{sig}.mp4"
-        if (path.exists() and path.stat().st_size > 40000
-                and self._ffprobe_ok(str(path))):
-            return str(path)
-        return None
-
-    def _ffprobe_ok(self, path):
-        try:
-            p = subprocess.run(
-                ["ffprobe", "-v", "error", "-select_streams", "v:0",
-                 "-show_entries", "stream=codec_name,width,height,pix_fmt",
-                 "-of", "default=nw=1", path],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
-            out = p.stdout.decode(errors="ignore")
-            if p.returncode != 0:
-                return False
-            if "codec_name=h264" not in out or "pix_fmt=yuv420p" not in out:
-                return False
-            for line in out.splitlines():
-                if line.startswith("width=") and int(line.split("=")[1]) % 2:
-                    return False
-                if line.startswith("height=") and int(line.split("=")[1]) % 2:
-                    return False
-            return True
-        except Exception:
-            return False
-
-    def _video_decodes(self, path, seconds=20):
-        if not path or not os.path.isfile(path):
-            return False
-        try:
-            p = subprocess.run(
-                ["ffmpeg", "-v", "error", "-xerror", "-i", path,
-                 "-t", str(seconds), "-f", "null", "-"],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
-            err = (p.stderr or b"").decode(errors="ignore").strip()
-            return p.returncode == 0 and not err
-        except Exception:
-            return False
-
-    def _probe_media(self, path):
-        dur, has_audio = 0.0, False
-        try:
-            r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
-                                "format=duration", "-of", "default=nw=1:nk=1", path],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
-            if r.returncode == 0:
-                try:
-                    dur = float(r.stdout.decode(errors="ignore").strip().splitlines()[0])
-                except Exception:
-                    dur = 0.0
-            r2 = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a",
-                                 "-show_entries", "stream=codec_type",
-                                 "-of", "csv=p=0", path],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
-            if r2.returncode == 0 and "audio" in r2.stdout.decode(errors="ignore").lower():
-                has_audio = True
-        except Exception:
-            pass
-        if dur <= 0 or dur > 14400:
-            dur = 30.0
-        return max(0.5, dur), has_audio
-
-    def _probe_dimensions(self, path):
-        try:
-            p = subprocess.run(
-                ["ffprobe", "-v", "error", "-select_streams", "v:0",
-                 "-show_entries", "stream=width,height", "-of", "csv=p=0", path],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
-            parts = p.stdout.decode(errors="ignore").strip().split(",")
-            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-                return int(parts[0]), int(parts[1])
-        except Exception:
-            pass
-        return 720, 1280
-
-    def _is_uploadable(self, path, max_bytes):
-        if not path or not os.path.isfile(path):
-            return False
-        if Path(path).suffix.lower() != ".mp4":
-            return False
-        if os.path.getsize(path) > max_bytes:
-            return False
-        if not self._ffprobe_ok(path):
-            return False
-        dur, has_audio = self._probe_media(path)
-        if not has_audio:
-            return False
-        if dur < 1.0 or dur > BSKY_MAX_SECONDS + 6:
-            return False
-        return self._video_decodes(path)
-
-    def _ensure_uploadable_mp4(self, source, cfg, max_bytes, force=False, tag="bsky"):
-        if not source or not os.path.isfile(source):
-            return None
-        if not self._has_ffmpeg():
-            self._log("❌ FFmpeg missing — cannot prepare upload.")
-            return None
-
-        if not force and self._is_uploadable(source, max_bytes):
-            return source
-
-        stamp_src = file_md5(source) + str(os.path.getmtime(source)) + tag
-        if force:
-            stamp_src += str(int(time.time()))
-        stamp = hashlib.md5(stamp_src.encode()).hexdigest()[:12]
-        out = CACHE_DIR / f"up_{tag}_{stamp}.mp4"
-
-        orient = cfg.get("video_orientation", ORIENTATIONS[0])
-        W, H = (720, 1280) if "720x1280" in orient else (
-            (1080, 1080) if "1:1" in orient else (1080, 1920))
-        W -= W % 2
-        H -= H % 2
-
-        dur, has_audio = self._probe_media(source)
-        dur = max(1.0, min(dur, BSKY_MAX_SECONDS))
-
-        vf = (f"scale={W}:{H}:force_original_aspect_ratio=decrease,"
-              f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,"
-              f"setsar=1,fps=30,format=yuv420p")
-
-        self._log(f"🎬 Preparing probe-safe MP4 ({W}x{H}, {dur:.0f}s, "
-                  f"audio={'yes' if has_audio else 'injected'})…")
-        self._set_activity("🎬 Preparing upload-safe video…")
-
-        ok = False
-        for attempt, (crf, preset) in enumerate(((23, "veryfast"), (26, "ultrafast")), 1):
-            try:
-                if out.exists():
-                    out.unlink()
-            except Exception:
-                pass
-
-            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                   "-i", source]
-            if not has_audio:
-                cmd += ["-f", "lavfi", "-i",
-                        "anullsrc=channel_layout=stereo:sample_rate=44100"]
-            cmd += ["-t", f"{dur:.2f}", "-vf", vf, "-map", "0:v:0"]
-            if has_audio:
-                cmd += ["-map", "0:a:0"]
+            font = ImageFont.load_default()
+        words, lines, cur = text.split(), [], ""
+        for word in words:
+            trial = (cur + " " + word).strip()
+            if draw.textlength(trial, font=font) > w * 0.86:
+                lines.append(cur)
+                cur = word
             else:
-                cmd += ["-map", "1:a:0"]
-            cmd += ["-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
-                    "-c:v", "libx264", "-profile:v", "main", "-level", "4.0",
-                    "-preset", preset, "-crf", str(crf),
-                    "-maxrate", "4M", "-bufsize", "8M",
-                    "-pix_fmt", "yuv420p", "-r", "30",
-                    "-g", "60", "-keyint_min", "30", "-sc_threshold", "0",
-                    "-avoid_negative_ts", "make_zero",
-                    *ffmpeg_sync_args(), "-map_metadata", "-1",
-                    "-movflags", "+faststart", str(out)]
-            if not has_audio:
-                cmd.insert(cmd.index("-t"), "-shortest")
+                cur = trial
+        if cur:
+            lines.append(cur)
+        lines = lines[:4]
+        y = h - (len(lines) * (fontsize + 8)) - int(h * 0.09)
+        for line in lines:
+            tw = draw.textlength(line, font=font)
+            draw.text(((w - tw) / 2 + 2, y + 2), line, font=font, fill=(0, 0, 0, 200))
+            draw.text(((w - tw) / 2, y), line, font=font, fill=(255, 255, 255, 255))
+            y += fontsize + 8
+        img.save(tmp)
 
-            try:
-                proc = subprocess.run(cmd, stdout=subprocess.PIPE,
-                                      stderr=subprocess.PIPE, timeout=900)
-            except Exception as exc:
-                self._log(f"   encode error (attempt {attempt}): {exc}")
-                continue
+        out = OUTPUT_DIR / (video.stem + "_overlay.mp4")
+        res = run([
+            FFMPEG, "-y", "-i", str(video), "-i", str(tmp),
+            "-filter_complex", "[0:v][1:v]overlay=0:0",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-pix_fmt", "yuv420p", "-c:a", "copy",
+            "-movflags", "+faststart", str(out),
+        ], timeout=900)
+        tmp.unlink(missing_ok=True)
+        if res and res.returncode == 0:
+            return out
+        self.log("Overlay failed, using source video.")
+        return video
 
-            if (proc.returncode == 0 and out.exists()
-                    and out.stat().st_size > 40000
-                    and self._ffprobe_ok(str(out))
-                    and self._video_decodes(str(out))):
-                ok = True
-                break
-            err = (proc.stderr or b"").decode(errors="ignore").strip().splitlines()[-3:]
-            self._log(f"   encode attempt {attempt} failed: {' | '.join(err)}")
+    # ---- posting engine ----
 
-        if not ok:
-            return None
+    def _selected_platforms(self):
+        return [p for p, v in self.platform_vars.items() if v.get()]
 
-        if out.stat().st_size > max_bytes:
-            self._log(f"📉 {out.stat().st_size // (1024*1024)}MB > "
-                      f"{max_bytes // (1024*1024)}MB — recompressing…")
-            target_mb = (max_bytes / (1024 * 1024)) * 0.92
-            d, _ = self._probe_media(str(out))
-            kbps = max(400, int((target_mb * 8192) / max(5.0, d)))
-            capped = out.with_suffix(".cap.mp4")
-            cmd2 = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(out),
-                    "-c:v", "libx264", "-preset", "veryfast", "-b:v", f"{kbps}k",
-                    "-maxrate", f"{kbps}k", "-bufsize", f"{kbps * 2}k",
-                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
-                    "-avoid_negative_ts", "make_zero",
-                    *ffmpeg_sync_args(), "-movflags", "+faststart", str(capped)]
-            try:
-                p3 = subprocess.run(cmd2, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, timeout=900)
-                if (p3.returncode == 0 and capped.exists()
-                        and capped.stat().st_size <= max_bytes
-                        and self._ffprobe_ok(str(capped))
-                        and self._video_decodes(str(capped))):
-                    os.replace(capped, out)
-            except Exception:
-                pass
-
-        self._log(f"✅ Upload-safe MP4 ready "
-                  f"({os.path.getsize(out) // 1024} KB)")
-        return str(out)
-
-    def _normalise_for_upload(self, source, cfg, max_bytes=None):
-        if not source or not os.path.isfile(source):
-            return None
-        if not self._has_ffmpeg():
-            self._log("❌ FFmpeg missing — cannot normalise video.")
-            return None
-        sig = "norm_" + file_md5(source)[:10]
-        if max_bytes:
-            sig += f"_{max_bytes // (1024 * 1024)}m"
-        out = CACHE_DIR / f"{sig}.mp4"
-        if out.exists() and out.stat().st_size > 40000 and self._ffprobe_ok(str(out)):
-            return str(out)
-
-        src_ext = Path(source).suffix.lower()
-        if src_ext not in VIDEO_EXTS:
-            self._log(f"⚠️ Unusual source format '{src_ext}' — will transcode anyway.")
-        self._log(f"🎬 Normalising {src_ext or 'video'} → MP4/H.264…")
-        self._set_activity(f"🎬 Normalising {src_ext} → MP4…")
-        orient = cfg.get("video_orientation", ORIENTATIONS[0])
-        W, H = (720, 1280) if "720x1280" in orient else (
-            (1080, 1080) if "1:1" in orient else (1080, 1920))
-        W -= W % 2
-        H -= H % 2
-        vf = (f"scale={W}:{H}:force_original_aspect_ratio=decrease,"
-              f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p")
-        _, has_audio = self._probe_media(source)
-
-        def _run(crf, preset, audio_br):
-            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", source,
-                   "-vf", vf, "-map", "0:v:0"]
-            if has_audio:
-                cmd += ["-map", "0:a:0", "-c:a", "aac", "-ar", "44100", "-ac", "2",
-                        "-b:a", audio_br]
-            cmd += ["-c:v", "libx264", "-profile:v", "main", "-level", "4.1",
-                    "-preset", preset, "-crf", str(crf),
-                    "-maxrate", "4M", "-bufsize", "8M",
-                    "-pix_fmt", "yuv420p", "-r", "30", *ffmpeg_sync_args(),
-                    "-map_metadata", "-1", "-movflags", "+faststart", str(out)]
-            return subprocess.run(cmd, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, timeout=600)
-
-        try:
-            proc = _run(23, "veryfast", "128k")
-        except Exception as exc:
-            self._log(f"Normalise error: {exc}")
-            return None
-        if proc.returncode != 0 or not self._ffprobe_ok(str(out)):
-            err = (proc.stderr or b"").decode(errors="ignore").strip().splitlines()[-2:]
-            self._log(f"First normalise pass failed: {' | '.join(err)}")
-            self._log("🎬 Retrying normalise (faster preset)…")
-            try:
-                proc2 = _run(28, "veryfast", "96k")
-            except Exception as exc:
-                self._log(f"Normalise retry error: {exc}")
-                return None
-            if proc2.returncode != 0 or not self._ffprobe_ok(str(out)):
-                err2 = (proc2.stderr or b"").decode(errors="ignore").strip().splitlines()[-2:]
-                self._log(f"Normalise retry failed: {' | '.join(err2)}")
-                return None
-
-        if max_bytes and out.stat().st_size > max_bytes:
-            self._log(f"📉 Video {out.stat().st_size // (1024*1024)}MB > "
-                      f"{max_bytes // (1024*1024)}MB — recompressing…")
-            target_mb = (max_bytes / (1024 * 1024)) * 0.95
-            dur, _ = self._probe_media(source)
-            bitrate_kbps = max(500, int((target_mb * 8192) / max(10, dur)))
-            capped = out.with_suffix(".capped.mp4")
-            cmd2 = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(out),
-                    "-c:v", "libx264", "-preset", "veryfast", "-b:v", f"{bitrate_kbps}k",
-                    "-maxrate", f"{bitrate_kbps}k", "-bufsize", f"{bitrate_kbps * 2}k",
-                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
-                    *ffmpeg_sync_args(), "-movflags", "+faststart", str(capped)]
-            try:
-                p3 = subprocess.run(cmd2, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, timeout=600)
-                if p3.returncode == 0 and capped.exists():
-                    os.replace(capped, out)
-            except Exception:
-                pass
-
-        self._log(self._t("msg_safe", w=W, h=H))
-        return str(out)
-
-    def _recreate_video_to_reel(self, cfg, source, overlay, force=False):
-        if not source or not os.path.isfile(source):
-            return None
-        if not self._has_ffmpeg():
-            return None
-        overlay = (overlay or "").strip()
-        if overlay and not HAS_PIL:
-            return None
-
-        sig = self._render_signature(cfg, source, overlay)
-        hit = self._cached_render(sig)
-        if hit and not force:
-            self._log(self._t("msg_render_reuse"))
-            return hit
-
-        with self._render_lock:
-            hit = self._cached_render(sig)
-            if hit and not force:
-                self._log(self._t("msg_render_reuse"))
-                return hit
-            orient = cfg.get("video_orientation", ORIENTATIONS[0])
-            W, H = (720, 1280) if "720x1280" in orient else (
-                (1080, 1080) if "1:1" in orient else (1080, 1920))
-            W -= W % 2
-            H -= H % 2
-            duration, has_audio = self._probe_media(source)
-
-            target = str(cfg.get("video_target") or DEFAULT_TARGET)
-            if target == "Auto":
-                want = duration
-            else:
-                try:
-                    want = float(target)
-                except Exception:
-                    want = 90.0
-            want = max(5.0, min(want, duration, 600.0))
-
-            start = 0.0
-            if duration > want + 1:
-                start = round(random.uniform(0, max(0.0, duration - want - 0.5)), 2)
-
-            out = CACHE_DIR / f"reel_{sig}.mp4"
-            png = None
-            y_off = 0
-            if overlay:
-                band_h = int(H * 0.26)
-                band_h -= band_h % 2
-                if band_h < 2:
-                    band_h = 2
-                y_off = H - band_h
-                y_off -= y_off % 2
-                png = CACHE_DIR / f"ov_{sig}.png"
-                try:
-                    img = Image.new("RGBA", (W, band_h), (0, 0, 0, 170))
-                    draw = ImageDraw.Draw(img)
-                    try:
-                        font = ImageFont.truetype(
-                            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                            max(20, int(W * 0.038)))
-                    except Exception:
-                        font = ImageFont.load_default()
-                    wrap_at = max(16, int(W / max(8, W * 0.021)))
-                    lines = textwrap.wrap(overlay[:600], width=wrap_at)
-                    y = 18
-                    for line in lines[:8]:
-                        if y + 24 > band_h:
-                            break
-                        draw.text((24, y), line, font=font, fill=(255, 215, 0, 255))
-                        y += int(W * 0.048)
-                    img.save(png)
-                except Exception as exc:
-                    self._log(f"Overlay build failed: {exc}")
-                    return None
-
-            base_cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                        "-ss", f"{start:.2f}", "-t", f"{want:.2f}", "-i", source]
-            if overlay:
-                vf = (f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,"
-                      f"crop={W}:{H},setsar=1,fps=30[bg];"
-                      f"[bg][1:v]overlay=0:{y_off},format=yuv420p[out]")
-                cmd = base_cmd + ["-i", str(png), "-filter_complex", vf, "-map", "[out]"]
-            else:
-                vf = (f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,"
-                      f"crop={W}:{H},setsar=1,fps=30,format=yuv420p[out]")
-                cmd = base_cmd + ["-filter_complex", vf, "-map", "[out]"]
-            if has_audio:
-                cmd += ["-map", "0:a?", "-c:a", "aac", "-ar", "44100", "-ac", "2",
-                        "-b:a", "128k"]
-            cmd += ["-c:v", "libx264", "-profile:v", "main", "-level", "4.1",
-                    "-preset", "veryfast", "-crf", "23", "-maxrate", "4M",
-                    "-bufsize", "8M", "-pix_fmt", "yuv420p", "-r", "30",
-                    "-avoid_negative_ts", "make_zero",
-                    *ffmpeg_sync_args(), "-map_metadata", "-1",
-                    "-movflags", "+faststart", str(out)]
-
-            label = "with overlay" if overlay else "clean"
-            self._log(f"♻️ Rendering {want:.0f}s reel ({label})…")
-            self._set_activity(f"♻️ Rendering {want:.0f}s reel…")
-            try:
-                proc = subprocess.run(cmd, stdout=subprocess.PIPE,
-                                      stderr=subprocess.PIPE, timeout=600)
-            except Exception as exc:
-                self._log(f"FFmpeg error: {exc}")
-                return None
-            if proc.returncode != 0 or not out.exists():
-                err = (proc.stderr or b"").decode(errors="ignore").strip().splitlines()[-3:]
-                self._log(f"❌ Render FFmpeg failed: {' | '.join(err)}")
-                return None
-            if not self._ffprobe_ok(str(out)) or not self._video_decodes(str(out)):
-                self._log("⚠️ Render failed validation — falling back to normalise.")
-                return self._normalise_for_upload(source, cfg)
-            self._log(f"✅ Reel ready ({want:.0f}s, {os.path.getsize(out)//1024} KB)")
-            return str(out)
-
-    def _render_click(self):
-        if self._cycle_busy.is_set():
-            self._log("⏳ Busy — render skipped.")
+    def start_posting(self):
+        if self.worker and self.worker.is_alive():
+            self.log("Already running.")
             return
-        self._snapshot_cfg()
-        cfg = self._get_cfg()
-
-        def worker():
-            src = self.video_path.get()
-            if not src or not os.path.isfile(src):
-                src = self._fetch_next_fresh_video_sync(cfg)
-            if not src:
-                self._log("❌ No source video for render.")
-                return
-            overlay = self._overlay_text(src)
-            out = self._recreate_video_to_reel(cfg, src, overlay,
-                                               force=self.force_render.get())
-            if out:
-                self._set_activity(f"✅ Reel ready: {Path(out).name}")
-        threading.Thread(target=worker, daemon=True).start()
-
-    # =======================================================================
-    # DAILY-LIMIT GATE + PREFLIGHT + POSTING
-    # =======================================================================
-    def _daily_gate(self, platform):
-        rolled = self.daily_state.force_rollover_check()
-        if rolled:
-            self._log("🌅 Daily counters rolled over (new day).")
-            self._update_daily_ui()
-        allowed, until, count, limit = self.daily_state.can_post(platform)
-        if allowed:
-            return True
-        self._log(f"⏸ {platform} daily limit reached ({count}/{limit}) — "
-                  f"auto-resume in {fmt_countdown(until)} at "
-                  f"{_next_reset_time().strftime('%H:%M:%S')}")
-        self._set_activity(f"⏸ {platform} blocked ({count}/{limit}) — "
-                           f"resumes in {fmt_countdown(until)}")
-        return False
-
-    def _preflight_platform(self, platform, cfg):
-        if platform == "Bluesky":
-            handle = cfg.get("bluesky_handle", "").strip().lstrip("@")
-            pw = cfg.get("bluesky_app_password", "").strip()
-            if not handle or not pw:
-                return False, "Missing Bluesky credentials."
-            try:
-                r = requests.post(
-                    "https://bsky.social/xrpc/com.atproto.server.createSession",
-                    json={"identifier": handle, "password": pw}, timeout=20)
-                if r.status_code != 200:
-                    return False, f"Bluesky login failed ({r.status_code}): {r.text[:200]}"
-                sess = r.json()
-                if not sess.get("accessJwt"):
-                    return False, "Bluesky login returned no accessJwt."
-                pds_host = self._bsky_resolve_pds_host(sess)
-                try:
-                    tok = self._bsky_video_quota_token(sess, pds_host)
-                    rr = requests.get(
-                        "https://video.bsky.app/xrpc/app.bsky.video.getUploadLimits",
-                        headers={"Authorization": f"Bearer {tok}"}, timeout=15)
-                    if rr.status_code == 200:
-                        lim = rr.json()
-                        remaining = lim.get("remainingDailyVideos")
-                        if remaining is not None and remaining <= 0:
-                            return False, "Bluesky daily video upload quota exhausted."
-                        self._log(f"   ✅ Bluesky preflight OK "
-                                  f"({remaining} videos left today)")
-                    else:
-                        self._log(f"   ⚠️ Bluesky quota preflight returned "
-                                  f"{rr.status_code} (non-blocking — upload will "
-                                  f"still be attempted)")
-                except Exception as exc:
-                    self._log(f"   ⚠️ Bluesky quota preflight error: {exc} "
-                              f"(non-blocking)")
-                return True, "ok"
-            except Exception as exc:
-                return False, f"Bluesky preflight error: {exc}"
-
-        for key, _ in PLATFORM_CREDS.get(platform, []):
-            if not cfg.get(key, "").strip():
-                return False, f"Missing {key}"
-        return True, "ok"
-
-    def _record_success(self, platform):
-        self.daily_state.record_post(platform)
-        _, _, count, limit = self.daily_state.can_post(platform)
-        self._log(f"📊 {platform}: {count}/{limit} today")
-        self.session_stats["posted"] += 1
-        self._update_stats_ui()
-        try:
-            self._update_daily_ui()
-        except Exception:
-            pass
-
-    # =======================================================================
-    # BLUESKY
-    # =======================================================================
-    def _bsky_get_service_token(self, sess, pds_host, aud, lxm, expire_seconds):
-        endpoint = f"https://{pds_host}/xrpc/com.atproto.server.getServiceAuth"
-        params = {"aud": aud, "exp": int(time.time()) + expire_seconds,
-                  "lxm": lxm}
-        r = requests.get(endpoint,
-                         headers={"Authorization": f"Bearer {sess['accessJwt']}"},
-                         params=params, timeout=20)
-        if r.status_code != 200:
-            raise RuntimeError(
-                f"getServiceAuth failed ({r.status_code}): {r.text[:400]}")
-        token = r.json().get("token")
-        if not token:
-            raise RuntimeError("getServiceAuth returned no token")
-        return token
-
-    def _bsky_video_quota_token(self, sess, pds_host):
-        return self._bsky_get_service_token(
-            sess, pds_host, "did:web:video.bsky.app",
-            "app.bsky.video.getUploadLimits", 1800)
-
-    def _bsky_video_job_token(self, sess, pds_host):
-        return self._bsky_get_service_token(
-            sess, pds_host, "did:web:video.bsky.app",
-            "app.bsky.video.getJobStatus", 1800)
-
-    def _bsky_upload_token(self, sess, pds_host):
-        return self._bsky_get_service_token(
-            sess, pds_host, f"did:web:{pds_host}",
-            "com.atproto.repo.uploadBlob", 1800)
-
-    def _bsky_resolve_pds_host(self, sess):
-        did = sess.get("did", "")
-        did_doc = sess.get("didDoc")
-        if isinstance(did_doc, dict):
-            for s in did_doc.get("service") or []:
-                if str(s.get("id", "")).endswith("#atproto_pds"):
-                    ep = s.get("serviceEndpoint", "")
-                    if ep:
-                        return ep.replace("https://", "").replace("http://", "").rstrip("/")
-        try:
-            r = requests.get(f"https://plc.directory/{did}", timeout=15)
-            if r.status_code == 200:
-                doc = r.json()
-                for s in doc.get("service") or []:
-                    if str(s.get("id", "")).endswith("#atproto_pds"):
-                        ep = s.get("serviceEndpoint", "")
-                        if ep:
-                            return ep.replace("https://", "").replace("http://", "").rstrip("/")
-        except Exception as exc:
-            self._log(f"   ⚠️ PDS resolution failed: {exc}")
-        return "bsky.social"
-
-    def _bluesky_upload_video(self, sess, video_path, cfg=None):
-        cfg = cfg or {}
-        video_service = "https://video.bsky.app"
-        max_bytes = 100 * 1024 * 1024
-
-        if not sess.get("did"):
-            raise RuntimeError("Bluesky session has no DID.")
-        if not sess.get("accessJwt"):
-            raise RuntimeError("Bluesky session has no access token.")
-
-        pds_host = self._bsky_resolve_pds_host(sess)
-
-        prepared = self._ensure_uploadable_mp4(video_path, cfg, max_bytes, tag="bsky")
-        if not prepared:
-            raise RuntimeError("Could not produce a valid MP4 for Bluesky upload.")
-        video_path = prepared
-        file_size = os.path.getsize(video_path)
-        if file_size > max_bytes:
-            raise RuntimeError(f"Video too large for Bluesky: "
-                               f"{file_size // (1024*1024)}MB > 100MB")
-
-        try:
-            quota_token = self._bsky_video_quota_token(sess, pds_host)
-            r_lim = requests.get(
-                f"{video_service}/xrpc/app.bsky.video.getUploadLimits",
-                headers={"Authorization": f"Bearer {quota_token}"}, timeout=15)
-            if r_lim.status_code == 200:
-                limits = r_lim.json()
-                remaining = limits.get("remainingDailyVideos")
-                remaining_bytes = limits.get("remainingDailyBytes")
-                if remaining is not None and remaining <= 0:
-                    raise RuntimeError("Bluesky daily video upload quota exhausted")
-                if remaining_bytes is not None and file_size > remaining_bytes:
-                    raise RuntimeError(
-                        f"Video exceeds Bluesky daily byte quota "
-                        f"({file_size} > {remaining_bytes})")
-                self._log(f"   📊 Bluesky quota: "
-                          f"{remaining if remaining is not None else '?'} videos left")
-            else:
-                self._log(f"   ⚠️ Quota preflight returned {r_lim.status_code} "
-                          f"(non-blocking) — proceeding to upload.")
-        except RuntimeError:
-            raise
-        except Exception as exc:
-            self._log(f"   ⚠️ Quota preflight error: {exc} (non-blocking)")
-
-        upload_token = self._bsky_upload_token(sess, pds_host)
-        self._set_activity("⬆ Uploading video to Bluesky…")
-
-        r = None
-        for attempt in (1, 2):
-            with open(video_path, "rb") as fh:
-                video_bytes = fh.read()
-            r = requests.post(
-                f"{video_service}/xrpc/app.bsky.video.uploadVideo",
-                headers={
-                    "Authorization": f"Bearer {upload_token}",
-                    "Content-Type": "video/mp4",
-                    "Content-Length": str(len(video_bytes)),
-                },
-                params={"did": sess["did"], "name": Path(video_path).name},
-                data=video_bytes, timeout=300)
-
-            if r.status_code in (200, 202):
-                break
-            if (r.status_code >= 500 and "probe" in r.text.lower() and attempt == 1):
-                self._log("   🔁 Bluesky could not probe the video — "
-                          "re-encoding from scratch and retrying…")
-                retry_path = self._ensure_uploadable_mp4(
-                    video_path, cfg, max_bytes, force=True, tag="bsky")
-                if not retry_path:
-                    self._log("   ⚠️ Re-encode failed — reporting original error.")
-                    break
-                video_path = retry_path
-                continue
-            break
-
-        if r is None:
-            raise RuntimeError("Bluesky upload produced no response.")
-
-        if r.status_code == 409:
-            self._log("   ℹ️ Bluesky reports video already exists — continuing.")
-        elif r.status_code == 429:
-            raise RuntimeError(f"Bluesky quota exceeded: {r.text[:300]}")
-        elif r.status_code not in (200, 202):
-            raise RuntimeError(f"Bluesky uploadVideo failed ({r.status_code}): "
-                               f"{r.text[:400]}")
-
-        resp_json = r.json() if r.content else {}
-        job_status = resp_json.get("jobStatus") or resp_json
-        job_id = job_status.get("jobId")
-        blob = job_status.get("blob")
-
-        if blob:
-            return blob
-
-        if not job_id:
-            self._log("   ⚠️ No jobId — trying direct uploadBlob fallback…")
-            with open(video_path, "rb") as f:
-                r2 = requests.post(
-                    f"https://{pds_host}/xrpc/com.atproto.repo.uploadBlob",
-                    headers={"Authorization": f"Bearer {sess['accessJwt']}"},
-                    files={"file": (Path(video_path).name, f, "video/mp4")},
-                    timeout=300)
-            if r2.status_code == 200:
-                return r2.json().get("blob")
-            raise RuntimeError(f"Bluesky uploadBlob fallback failed "
-                               f"({r2.status_code}): {r2.text[:300]}")
-
-        self._set_activity("⏳ Bluesky processing video…")
-        try:
-            status_token = self._bsky_video_job_token(sess, pds_host)
-        except Exception:
-            status_token = None
-
-        for _ in range(90):
-            time.sleep(2)
-            if status_token is None:
-                try:
-                    status_token = self._bsky_video_job_token(sess, pds_host)
-                except Exception:
-                    continue
-            try:
-                sr = requests.get(
-                    f"{video_service}/xrpc/app.bsky.video.getJobStatus",
-                    headers={"Authorization": f"Bearer {status_token}"},
-                    params={"jobId": job_id}, timeout=20)
-                if sr.status_code == 401:
-                    try:
-                        status_token = self._bsky_video_job_token(sess, pds_host)
-                    except Exception:
-                        status_token = None
-                    continue
-                if sr.status_code != 200:
-                    continue
-                st = sr.json().get("jobStatus", {})
-                if st.get("blob"):
-                    return st["blob"]
-                state = st.get("state")
-                if state == "JOB_STATE_COMPLETED" and st.get("blob"):
-                    return st["blob"]
-                if state == "JOB_STATE_FAILED":
-                    err_msg = st.get("message") or st.get("error") or "unknown"
-                    if "unconfirmed_email" in str(err_msg).lower():
-                        raise RuntimeError(
-                            "Bluesky upload refused: email not confirmed. "
-                            "Verify your email on bsky.social and try again.")
-                    raise RuntimeError(f"Bluesky video processing failed: {err_msg}")
-            except requests.RequestException:
-                continue
-        raise RuntimeError("Bluesky video processing timed out")
-
-    def _post_bluesky(self, text, video_path, cfg):
-        handle = cfg.get("bluesky_handle", "").strip().lstrip("@")
-        pw = cfg.get("bluesky_app_password", "").strip()
-        if not handle or not pw:
-            raise RuntimeError("Missing Bluesky credentials.")
-        base = "https://bsky.social"
-        r = requests.post(f"{base}/xrpc/com.atproto.server.createSession",
-                          json={"identifier": handle, "password": pw}, timeout=20)
-        if r.status_code != 200:
-            raise RuntimeError(f"Bluesky login failed ({r.status_code}): {r.text[:300]}")
-        sess = r.json()
-        if not sess.get("accessJwt"):
-            raise RuntimeError("Bluesky login returned no accessJwt.")
-
-        blob = None
-        if video_path and os.path.isfile(video_path):
-            blob = self._bluesky_upload_video(sess, video_path, cfg)
-
-        post = {
-            "$type": "app.bsky.feed.post",
-            "text": text[:300],
-            "createdAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        }
-        if blob:
-            post["embed"] = {"$type": "app.bsky.embed.video", "video": blob}
-
-        hdr = {"Authorization": f"Bearer {sess['accessJwt']}"}
-        rp = requests.post(
-            f"{base}/xrpc/com.atproto.repo.createRecord",
-            headers=hdr,
-            json={"repo": sess["did"],
-                  "collection": "app.bsky.feed.post",
-                  "record": post},
-            timeout=20)
-        if rp.status_code != 200:
-            raise RuntimeError(f"Bluesky createRecord failed ({rp.status_code}): "
-                               f"{rp.text[:300]}")
-        return rp.json()
-
-    # =======================================================================
-    # OTHER POSTERS
-    # =======================================================================
-    def _post_facebook(self, text, video_path, cfg):
-        pid = cfg.get("fb_page_id", "").strip()
-        tok = cfg.get("fb_page_token", "").strip()
-        if not pid or not tok:
-            raise RuntimeError("Missing Facebook Page credentials.")
-        if video_path and os.path.isfile(video_path):
-            with open(video_path, "rb") as f:
-                r = requests.post(
-                    f"https://graph-video.facebook.com/{FB_API_VERSION}/{pid}/videos",
-                    data={"description": text, "access_token": tok},
-                    files={"source": f}, timeout=300)
-                r.raise_for_status()
-            return r.json()
-        r = requests.post(
-            f"https://graph.facebook.com/{FB_API_VERSION}/{pid}/feed",
-            data={"message": text, "access_token": tok}, timeout=60)
-        r.raise_for_status()
-        return r.json()
-
-    def _post_mastodon(self, text, video_path, cfg):
-        inst = cfg.get("mastodon_instance", "").strip().rstrip("/")
-        tok = cfg.get("mastodon_token", "").strip()
-        if not inst or not tok:
-            raise RuntimeError("Missing Mastodon credentials.")
-        hdr = {"Authorization": f"Bearer {tok}"}
-        media_id = None
-        if video_path and os.path.isfile(video_path):
-            with open(video_path, "rb") as f:
-                rm = requests.post(f"{inst}/api/v2/media", headers=hdr,
-                                   files={"file": f}, timeout=300)
-                rm.raise_for_status()
-                media_id = rm.json().get("id")
-        data = {"status": text[:5000]}
-        if media_id:
-            data["media_ids[]"] = media_id
-        r = requests.post(f"{inst}/api/v1/statuses", headers=hdr,
-                          data=data, timeout=60)
-        r.raise_for_status()
-        return r.json()
-
-    def _post_linkedin(self, text, video_path, cfg):
-        urn = cfg.get("linkedin_person_urn", "").strip()
-        tok = cfg.get("linkedin_token", "").strip()
-        if not urn or not tok:
-            raise RuntimeError("Missing LinkedIn credentials.")
-        hdr = {"Authorization": f"Bearer {tok}",
-               "Content-Type": "application/json",
-               "X-Restli-Protocol-Version": "2.0.0"}
-        payload = {
-            "author": urn,
-            "lifecycleState": "PUBLISHED",
-            "specificContent": {
-                "com.linkedin.ugc.ShareContent": {
-                    "shareCommentary": {"text": text[:3000]},
-                    "shareMediaCategory": "NONE",
-                }
-            },
-            "visibility": {"com.linkedin.ugc.MemberNetworkVisibility": "PUBLIC"}
-        }
-        r = requests.post("https://api.linkedin.com/v2/ugcPosts",
-                          headers=hdr, json=payload, timeout=60)
-        r.raise_for_status()
-        return r.json() if r.content else {}
-
-    def _post_x(self, text, video_path, cfg):
-        if not HAS_OAUTH1:
-            raise RuntimeError("requests_oauthlib not installed for X OAuth1.")
-        ck = cfg.get("x_api_key", "").strip()
-        cs = cfg.get("x_api_secret", "").strip()
-        at = cfg.get("x_access_token", "").strip()
-        asec = cfg.get("x_access_secret", "").strip()
-        if not all((ck, cs, at, asec)):
-            raise RuntimeError("Missing X / Twitter credentials.")
-        auth = OAuth1(ck, cs, at, asec)
-        r = requests.post("https://api.twitter.com/2/tweets",
-                          auth=auth, json={"text": text[:280]}, timeout=60)
-        r.raise_for_status()
-        return r.json()
-
-    def _post_threads(self, text, video_path, cfg):
-        uid = cfg.get("threads_user_id", "").strip()
-        tok = cfg.get("threads_token", "").strip()
-        if not uid or not tok:
-            raise RuntimeError("Missing Threads credentials.")
-        r = requests.post(
-            f"https://graph.threads.net/v1.0/{uid}/threads",
-            data={"media_type": "TEXT", "text": text[:500], "access_token": tok},
-            timeout=60)
-        r.raise_for_status()
-        cid = r.json().get("id")
-        r2 = requests.post(
-            f"https://graph.threads.net/v1.0/{uid}/threads_publish",
-            data={"creation_id": cid, "access_token": tok}, timeout=60)
-        r2.raise_for_status()
-        return r2.json()
-
-    def _post_telegram(self, text, video_path, cfg):
-        tok = cfg.get("telegram_bot_token", "").strip()
-        cid = cfg.get("telegram_chat_id", "").strip()
-        if not tok or not cid:
-            raise RuntimeError("Missing Telegram credentials.")
-        base = f"https://api.telegram.org/bot{tok}"
-        if video_path and os.path.isfile(video_path):
-            with open(video_path, "rb") as f:
-                r = requests.post(f"{base}/sendVideo",
-                                  data={"chat_id": cid, "caption": text[:1024]},
-                                  files={"video": f}, timeout=300)
-                r.raise_for_status()
-            return r.json()
-        r = requests.post(f"{base}/sendMessage",
-                          data={"chat_id": cid, "text": text[:4000]}, timeout=60)
-        r.raise_for_status()
-        return r.json()
-
-    PLATFORM_POSTERS = {
-        "Facebook Page": "_post_facebook", "Bluesky": "_post_bluesky",
-        "Mastodon": "_post_mastodon", "LinkedIn": "_post_linkedin",
-        "X / Twitter": "_post_x", "Threads": "_post_threads",
-        "Telegram": "_post_telegram",
-    }
-
-    def _post_to_platform(self, platform, text, video_path, cfg):
-        fn_name = self.PLATFORM_POSTERS.get(platform)
-        if not fn_name:
-            raise RuntimeError(f"No poster for {platform}")
-        return getattr(self, fn_name)(text, video_path, cfg)
-
-    def _verify_post(self, platform, resp):
-        return bool(resp) if resp is not None else True
-
-    # ---------- post flow ----------
-    def _prepare_post_content(self, cfg, video_path, meta=None):
-        use_topic = bool(cfg.get("use_topic", True))
-        use_heading = bool(cfg.get("use_heading", True))
-        match = bool(cfg.get("match_video_text", True))
-        cue = self._extract_video_cue(video_path) if video_path else ""
-        if meta is None:
-            meta = self._video_meta(video_path) if match else {}
-        meta_title = meta.get("title") or ""
-
-        topic = cfg.get("topic", "").strip() if use_topic else ""
-        if use_topic and not topic:
-            topic = self._topic_from_meta(meta) or cue
-        if use_topic and not topic:
-            topic = self._ai_generate_topic_sync(cfg)
-
-        user_heading = cfg.get("video_heading", "").strip() if use_heading else ""
-
-        caption = self._get_caption()
-        if not caption:
-            caption = self._ai_generate_caption(cfg, topic, user_heading, cue, meta)
-            if meta:
-                local = self._caption_from_meta(meta, cue, user_heading)
-                if local and not self._matches_video(caption, meta, need=2):
-                    caption = local
-
-        if use_heading:
-            heading = user_heading or self._heading_from_caption(caption, meta, cue, cfg)
-            heading = clip_text(heading, 90)
-            caption = self._ensure_caption_matches_heading(caption, heading)
-        else:
-            heading = ""
-        return caption, heading, topic
-
-    def _prepare_upload_video(self, platform, cfg, src):
-        max_bytes = PLATFORM_LIMITS.get(platform, {}).get("bytes", 100 * 1024 * 1024)
-        overlay = self._overlay_text(src)
-        rendered = self._recreate_video_to_reel(cfg, src, overlay, force=False)
-        if rendered and os.path.isfile(rendered):
-            if os.path.getsize(rendered) <= max_bytes:
-                return rendered
-            self._log(f"📉 Rendered reel exceeds {platform} byte limit — capping…")
-            capped = self._normalise_for_upload(rendered, cfg, max_bytes=max_bytes)
-            if capped:
-                return capped
-        return self._normalise_for_upload(src, cfg, max_bytes=max_bytes)
-
-    def _do_post_attempt(self, platform, cfg):
-        if self._media_busy.is_set():
-            return None
-
-        src = self.video_path.get()
-        if not src or not os.path.isfile(src):
-            self._log(self._t("msg_no_video"))
-            return None
-
-        try:
-            match = bool(cfg.get("match_video_text", True))
-            vid = self.current_video_id or youtube_id_from_path(src) \
-                or extract_youtube_id(self.video_url.get())
-            meta = self._video_meta(src, vid=vid) if match else {}
-
-            eff = dict(cfg)
-            eff["video_source_url"] = self._resolve_video_url(src)
-
-            rendered = self._prepare_upload_video(platform, eff, src)
-            if not rendered:
-                self._log("❌ Unable to prepare video for upload "
-                          "(any format). Check that FFmpeg is installed.")
-                return False
-
-            caption_base, heading, topic = self._prepare_post_content(eff, rendered, meta)
-            caption_final = self._finalize_caption(caption_base, eff, platform,
-                                                   heading, topic, meta)
-
-            self._set_activity(f"🚀 Posting to {platform}…")
-            resp = self._post_to_platform(platform, caption_final, rendered, eff)
-            if self.verify_posts.get():
-                self._verify_post(platform, resp)
-
-            self._record_success(platform)
-            self._mark_path_used(src, extract_youtube_id(eff["video_source_url"]))
-            self._log(self._t("msg_posted", plat=platform))
-            self._set_activity(f"✅ Posted to {platform}")
-            self._post_ding()
-            return True
-        except Exception as exc:
-            self._log(self._t("msg_failed", plat=platform, err=exc))
-            self._set_activity(f"❌ {platform} failed: {exc}")
-            self.session_stats["failed"] += 1
-            self._update_stats_ui()
-            return False
-
-    def _post_one(self, platform, cfg, skip_gate=False, _retry=0):
-        if not skip_gate and not self._daily_gate(platform):
-            return None
-
-        ok, reason = self._preflight_platform(platform, cfg)
-        if not ok:
-            self._log(f"❌ {platform} preflight failed: {reason}")
-            self._set_activity(f"❌ {platform} preflight: {reason}")
-            self.session_stats["failed"] += 1
-            self._update_stats_ui()
-            return False
-
-        if not self._acquire_platform(platform):
-            return None
-
-        try:
-            result = self._do_post_attempt(platform, cfg)
-            if (result is False
-                    and _retry < 1
-                    and not self._media_busy.is_set()
-                    and self.retry_fail.get()):
-                self._log(f"🔁 Retrying {platform} once (retry {_retry + 1})…")
-                time.sleep(2)
-                result = self._do_post_attempt(platform, cfg)
-            return result
-        finally:
-            self._release_platform(platform)
-
-    def _get_target_platforms(self):
-        if self.multipost_accounts.get() and self.accounts:
-            platforms = []
-            for name, adata in self.accounts.items():
-                plat = adata.get("active_platform", "Bluesky")
-                if plat not in platforms:
-                    platforms.append(plat)
-            return platforms
-        return [self.active_platform.get()]
-
-    def _post_now(self):
-        if self._cycle_busy.is_set():
-            self._log(self._t("msg_busy"))
+        if not self.queue_files:
+            messagebox.showinfo(APP_NAME, "Queue is empty.")
             return
-        self._snapshot_cfg()
-        cfg = self._get_cfg()
-
-        def worker():
-            self._cycle_busy.set()
-            try:
-                src = self.video_path.get()
-                if not src or not os.path.isfile(src) or self._is_video_used(src):
-                    src = self._fetch_next_fresh_video_sync(cfg)
-                if not src:
-                    self._log("❌ No source video.")
-                    return
-                if self.multipost_accounts.get() and self.accounts:
-                    for name, adata in self.accounts.items():
-                        if self.stop_event.is_set():
-                            break
-                        plat = adata.get("active_platform", "Bluesky")
-                        self._log(f"👥 {name} → {plat}")
-                        r = self._post_one(plat, adata)
-                        if r is False:
-                            self._refresh_queries_on_failure()
-                else:
-                    r = self._post_one(self.active_platform.get(), cfg)
-                    if r is False:
-                        self._refresh_queries_on_failure()
-            finally:
-                self._cycle_busy.clear()
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _post_all_accounts(self):
-        if self._cycle_busy.is_set():
-            self._log(self._t("msg_busy"))
+        platforms = self._selected_platforms()
+        if not platforms:
+            messagebox.showinfo(APP_NAME, "Select at least one platform.")
             return
-        if not self.accounts:
-            self._log("No saved accounts to post to.")
-            return
-        self._snapshot_cfg()
-        cfg = self._get_cfg()
+        self.save_ai()
+        self.stop_flag.clear()
+        self.worker = threading.Thread(target=self._run_queue, daemon=True)
+        self.worker.start()
 
-        def worker():
-            self._cycle_busy.set()
-            try:
-                src = self.video_path.get()
-                if not src or not os.path.isfile(src) or self._is_video_used(src):
-                    src = self._fetch_next_fresh_video_sync(cfg)
-                if not src:
-                    self._log("❌ No source video.")
-                    return
-                for name, adata in self.accounts.items():
-                    if self.stop_event.is_set():
-                        break
-                    plat = adata.get("active_platform", "Bluesky")
-                    self._log(f"👥 Posting saved account: {name} → {plat}")
-                    r = self._post_one(plat, adata)
-                    if r is False:
-                        self._refresh_queries_on_failure()
-            finally:
-                self._cycle_busy.clear()
-        threading.Thread(target=worker, daemon=True).start()
-
-    # =======================================================================
-    # SCHEDULER
-    # =======================================================================
-    def _start_scheduler(self):
-        if self.scheduler_running:
-            return
-        self.scheduler_running = True
-        self.stop_event.clear()
-        self.start_btn.configure(state="disabled")
-        self.stop_btn.configure(state="normal")
-        self.scheduler_thread = threading.Thread(
-            target=self._scheduler_loop, daemon=True)
-        self.scheduler_thread.start()
-        self._log("▶ Auto-poster started.")
-        self._set_activity("▶ Auto-poster running")
-
-    def _stop_scheduler(self):
-        if not self.scheduler_running:
-            return
-        self.scheduler_running = False
-        self.stop_event.set()
-        self.start_btn.configure(state="normal")
-        self.stop_btn.configure(state="disabled")
-        self._log("⏹ Auto-poster stopped.")
-        self._set_activity("⏹ Auto-poster stopped")
-
-    def _scheduler_loop(self):
-        while self.scheduler_running and not self.stop_event.is_set():
-            try:
-                self._snapshot_cfg()
-                cfg = self._get_cfg()
-                targets = self._get_target_platforms()
-
-                can_any = False
-                earliest_reset = 0.0
-                blocked_names = []
-                for p in targets:
-                    allowed, until, count, limit = self.daily_state.can_post(p)
-                    if allowed:
-                        can_any = True
-                    else:
-                        blocked_names.append(f"{p} ({count}/{limit})")
-                        if earliest_reset == 0.0 or until < earliest_reset:
-                            earliest_reset = until
-
-                if not can_any:
-                    wait = max(5.0, earliest_reset + 5.0)
-                    self._log(f"⏸ All platforms at daily limit: "
-                              f"{', '.join(blocked_names)} — "
-                              f"sleeping {fmt_countdown(wait)} until midnight reset.")
-                    self._set_activity(f"⏸ Daily limit — auto-resume in {fmt_countdown(wait)}")
-                    self._sleep_with_progress(wait, prefix="⏸ Resumes in ")
-                    continue
-
-                self._run_autopost_cycle(cfg)
-
-                n = max(1, int(cfg.get("posts_per_hour", 4)))
-                interval = 3600.0 / n
-                self._sleep_with_progress(interval, prefix="⏳ Next post in ")
-            except Exception as exc:
-                self._log(f"❌ Scheduler error: {exc}")
-                traceback.print_exc()
-                time.sleep(5)
-
-        self.scheduler_running = False
-        try:
-            self.after(0, lambda: self.start_btn.configure(state="normal"))
-            self.after(0, lambda: self.stop_btn.configure(state="disabled"))
-        except Exception:
-            pass
-
-    def _sleep_with_progress(self, total, prefix=""):
-        end = time.time() + max(0.0, total)
-        while time.time() < end and not self.stop_event.is_set():
-            remaining = end - time.time()
-            pct = 100.0 * (1.0 - remaining / total) if total > 0 else 100.0
-            self._set_sched_progress(pct, f"{prefix}{fmt_countdown(remaining)}")
-            time.sleep(1)
-        self._set_sched_progress(100, "Ready")
-
-    def _run_autopost_cycle(self, cfg):
-        if self._cycle_busy.is_set():
-            return
-        self._cycle_busy.set()
-        try:
-            src = self.video_path.get()
-            if not src or not os.path.isfile(src) or self._is_video_used(src):
-                src = self._fetch_next_fresh_video_sync(cfg)
-                if not src:
-                    self._log("❌ No source video.")
-                    return
-
-            if self.multipost_accounts.get() and self.accounts:
-                for name, adata in self.accounts.items():
-                    if self.stop_event.is_set():
-                        break
-                    plat = adata.get("active_platform", "Bluesky")
-                    if not self.daily_state.can_post(plat)[0]:
-                        continue
-                    r = self._post_one(plat, adata)
-                    if r is False:
-                        self._refresh_queries_on_failure()
-            else:
-                plat = self.active_platform.get()
-                if self.daily_state.can_post(plat)[0]:
-                    r = self._post_one(plat, cfg)
-                    if r is False:
-                        self._refresh_queries_on_failure()
-        finally:
-            self._cycle_busy.clear()
-
-    # =======================================================================
-    # ACCOUNTS
-    # =======================================================================
-    def _refresh_accounts(self):
-        def apply():
-            try:
-                self.acct_list.delete(0, "end")
-                for name in sorted(self.accounts.keys()):
-                    self.acct_list.insert("end", name)
-            except Exception:
-                pass
-        try:
-            self.after(0, apply)
-        except Exception:
-            pass
-
-    def _save_current_account(self):
-        name = self.account_name.get().strip()
-        if not name:
-            messagebox.showwarning("Save account", "Enter an account name.")
-            return
-        self._snapshot_cfg()
-        self.accounts[name] = self._get_cfg()
-        save_json(ACCOUNTS_FILE, self.accounts)
-        self._refresh_accounts()
-        self._log(f"💾 Saved account: {name}")
-
-    def _load_selected_account(self):
-        sel = self.acct_list.curselection()
-        if not sel:
-            self._log("⚠️ Select an account first.")
-            return
-        name = self.acct_list.get(sel[0])
-        data = self.accounts.get(name)
-        if not data:
-            return
-        self._apply_cfg_to_ui(data)
-        self.account_name.set(name)
-        self._log(f"📥 Loaded account: {name}")
-
-    def _delete_selected_account(self):
-        sel = self.acct_list.curselection()
-        if not sel:
-            self._log("⚠️ Select an account first.")
-            return
-        name = self.acct_list.get(sel[0])
-        if not messagebox.askyesno("Delete", f"Delete account '{name}'?"):
-            return
-        self.accounts.pop(name, None)
-        save_json(ACCOUNTS_FILE, self.accounts)
-        self._refresh_accounts()
-        self._log(f"🗑️ Deleted account: {name}")
-
-    # =======================================================================
-    # TEST / LOG / CLOSE
-    # =======================================================================
-    def _test_active_platform(self):
-        plat = self.active_platform.get()
-        self._log(f"🧪 Testing credentials for {plat}…")
-
-        def worker():
-            try:
-                creds = {k: v.get().strip() for k, v in self.cred_vars[plat].items()}
-                if any(not v for v in creds.values()):
-                    missing = [k for k, v in creds.items() if not v]
-                    self._log(f"❌ {plat} missing: {', '.join(missing)}")
-                    return
-
-                if plat == "Bluesky":
-                    handle = creds["bluesky_handle"].lstrip("@")
-                    r = requests.post(
-                        "https://bsky.social/xrpc/com.atproto.server.createSession",
-                        json={"identifier": handle,
-                              "password": creds["bluesky_app_password"]},
-                        timeout=15)
-                    r.raise_for_status()
-                    sess = r.json()
-                    self._log("✅ Bluesky login OK")
-                    pds_host = self._bsky_resolve_pds_host(sess)
-                    try:
-                        tok = self._bsky_video_quota_token(sess, pds_host)
-                        self._log("   🔑 Video quota token OK "
-                                  "(aud=did:web:video.bsky.app, lxm=getUploadLimits)")
-                        lim = requests.get(
-                            "https://video.bsky.app/xrpc/app.bsky.video.getUploadLimits",
-                            headers={"Authorization": f"Bearer {tok}"}, timeout=15)
-                        if lim.status_code == 200:
-                            data = lim.json()
-                            self._log(
-                                f"✅ Bluesky video quota OK — "
-                                f"{data.get('remainingDailyVideos', '?')} videos left, "
-                                f"{data.get('remainingDailyBytes', '?')} bytes left")
-                        else:
-                            self._log(
-                                f"⚠️ Quota check returned {lim.status_code} "
-                                f"(non-blocking — upload will still work)")
-                    except Exception as exc:
-                        self._log(f"⚠️ Quota check failed: {exc} (non-blocking)")
-                elif plat == "Mastodon":
-                    inst = creds["mastodon_instance"].rstrip("/")
-                    r = requests.get(f"{inst}/api/v1/account/verify_credentials",
-                                     headers={"Authorization":
-                                              f"Bearer {creds['mastodon_token']}"},
-                                     timeout=15)
-                    r.raise_for_status()
-                    self._log(f"✅ {plat} credentials valid.")
-                elif plat == "Telegram":
-                    r = requests.get(
-                        f"https://api.telegram.org/bot{creds['telegram_bot_token']}/getMe",
-                        timeout=15)
-                    r.raise_for_status()
-                    self._log(f"✅ {plat} credentials valid.")
-                elif plat == "Facebook Page":
-                    r = requests.get(
-                        f"https://graph.facebook.com/{FB_API_VERSION}/{creds['fb_page_id']}",
-                        params={"access_token": creds["fb_page_token"]}, timeout=15)
-                    r.raise_for_status()
-                    self._log(f"✅ {plat} credentials valid.")
-                else:
-                    self._log(f"ℹ️ Basic check only for {plat}.")
-            except Exception as exc:
-                self._log(f"❌ {plat} test failed: {exc}")
-        threading.Thread(target=worker, daemon=True).start()
+    def stop_posting(self):
+        self.stop_flag.set()
+        self.log("Stop requested.")
 
     def _test_real_post_click(self):
-        plat = self.active_platform.get()
-        self._log(f"🧪 Sending REAL test post to {plat}…")
+        platforms = self._selected_platforms()
+        if not platforms:
+            messagebox.showinfo(APP_NAME, "Select a platform first.")
+            return
+        threading.Thread(target=self._do_post_attempt, args=(None, platforms[0], True),
+                         daemon=True).start()
 
-        def worker():
+    def _run_queue(self):
+        cap = int(self.cfg.get("behaviour", "per_platform_daily_cap", default=12) or 12)
+        delay = int(self.cfg.get("behaviour", "delay_between_posts", default=45) or 45)
+        platforms = self._selected_platforms()
+
+        for item in list(self.queue_files):
+            if self.stop_flag.is_set():
+                break
+            self.log("=== Processing " + item.name)
+            video = self._materialise(item)
+            if not video:
+                continue
+
+            url = _resolve_video_url(self.url_map, video) or self.v_source.get().strip()
+            meta = _video_meta(url) if url else {}
+
+            if str(video.resolve()) in self.used_videos:
+                self.log("Already posted, skipping.")
+                continue
+
+            for platform in platforms:
+                if self.stop_flag.is_set():
+                    break
+                if self.state.left(platform, cap) <= 0:
+                    self.log(f"{platform}: daily cap reached.")
+                    continue
+                self._do_post_attempt(video, platform, False, meta, url)
+                time.sleep(max(2, delay // max(1, len(platforms))))
+
+            self.used_videos[str(video.resolve())] = now_stamp()
+            self._save_json(USED_VIDEOS_PATH, self.used_videos)
+
+        self.log("=== Queue finished.")
+
+    def _materialise(self, item: Path):
+        """Turn a queue entry into a local file path."""
+        if str(item).startswith("url:"):
+            url = str(item)[4:]
+            vid = extract_video_id(url)
             try:
-                creds = {k: v.get().strip() for k, v in self.cred_vars[plat].items()}
-                if any(not v for v in creds.values()):
-                    missing = [k for k, v in creds.items() if not v]
-                    self._log(f"❌ {plat} missing: {', '.join(missing)}")
-                    return
-                cfg = dict(self.cfg)
-                cfg.update(creds)
-                cfg["active_platform"] = plat
-                text = ("SocialSlap test post — connection OK ✅ "
-                        f"({datetime.now().strftime('%H:%M:%S')})")
-                resp = self._post_to_platform(plat, text, None, cfg)
-                self._log(f"✅ REAL test post to {plat} succeeded.")
-                self._set_activity(f"✅ Test post OK ({plat})")
-                self._post_ding()
+                path = download_video(url, self.download_dir, vid)
+                _bind_video_source(self.url_map, path, url)
+                return path
             except Exception as exc:
-                self._log(f"❌ REAL test post to {plat} failed: {exc}")
-                self._set_activity(f"❌ Test post failed: {exc}")
-        threading.Thread(target=worker, daemon=True).start()
+                self.log("Download failed: " + str(exc))
+                return None
+        return Path(str(item))
 
-    def _clear_log(self):
+    def _do_post_attempt(self, video, platform, test=False, meta=None, url=""):
         try:
-            self.log_text.configure(state="normal")
-            self.log_text.delete("1.0", "end")
-            self.log_text.configure(state="disabled")
-        except Exception:
-            pass
+            meta = meta if meta is not None else {}
+            text = ""
+            if not test:
+                try:
+                    prompt = build_prompt(self.cfg, meta, platform)
+                    text = ask_ai(self.cfg, prompt)
+                    if not _matches_video(text, meta):
+                        self.log("Caption looked off-topic, retrying once.")
+                        text = ask_ai(self.cfg, prompt + "\n\nStay strictly on topic.")
+                except Exception as exc:
+                    self.log("AI failed: " + str(exc))
+                    text = (self.cfg.get("heading") or meta.get("title") or "New video").strip()
+            else:
+                text = "Test post from " + APP_NAME
 
-    def _copy_log(self):
-        try:
-            content = self.log_text.get("1.0", "end")
-            self.clipboard_clear()
-            self.clipboard_append(content)
-            self._log("📋 Log copied to clipboard.")
-        except Exception:
-            pass
+            limit = PLATFORM_LIMITS.get(platform, 280)
+            text = clamp(text, limit)
 
-    def _on_close(self):
-        self._closing = True
-        try:
-            self.stop_event.set()
-        except Exception:
-            pass
-        try:
-            if self._snapshot_job:
-                self.after_cancel(self._snapshot_job)
-        except Exception:
-            pass
-        try:
-            if self._daily_timer_job:
-                self.after_cancel(self._daily_timer_job)
-        except Exception:
-            pass
-        try:
-            self._snapshot_cfg()
-        except Exception:
-            pass
-        try:
-            self.bg_canvas.stop()
-        except Exception:
-            pass
-        self.destroy()
+            prepared = None
+            if video:
+                prepared = Path(video)
+                if platform == "bluesky":
+                    prepared = _ensure_uploadable_mp4(prepared)
+                if self.cfg.get("behaviour", "burn_overlay", default=False) and text:
+                    prepared = self.burn_overlay(prepared, text)
+                    prepared = _cached_render(prepared, {"overlay": True})
+
+            poster = POSTERS.get(platform)
+            if not poster:
+                raise PosterError("No poster for " + platform)
+
+            result = poster(self.cfg, text, prepared)
+            self.state.bump(platform)
+            self.log(f"{platform}: OK ({result})")
+            self._post_ding()
+            return True
+
+        except Exception as exc:
+            self.log(f"{platform}: FAILED - {exc}")
+            self.log(traceback.format_exc(limit=2))
+            return False
 
 
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# main
+# --------------------------------------------------------------------------
+
 def main():
+    for d in (DATA_DIR, OUTPUT_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+    if not shutil.which(FFMPEG) and not Path(FFMPEG).exists():
+        print("Warning: ffmpeg not found on PATH. Set FFMPEG_DIR or install it.")
     app = SocialSlapApp()
     app.mainloop()
 

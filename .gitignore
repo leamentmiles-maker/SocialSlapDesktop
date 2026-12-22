@@ -1,0 +1,19 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Private account information
+saved_accounts.json
+.env
+
+# Runtime data
+cache/
+daemon_state.json
+daily_state.json
+used_videos.json
+
+# Generated media
+fetched_videos/
+generated_videos/
+thumbs/

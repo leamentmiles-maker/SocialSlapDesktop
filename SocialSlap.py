@@ -10,9 +10,32 @@ Fixes vs 17.3:
 - Any video format accepted and transcoded to MP4/H.264/yuv420p
 - Queries: expanded pool, random across categories every launch, refresher waits
   15 min and uses a RANDOM category (not the persisted topic)
+
+Fixes vs 17.4 (Bluesky "failed to probe video"):
+- Every Bluesky upload now goes through a hardened, probe-safe MP4 pass.
+- Files are validated with a real decode pass before upload.
+- If Bluesky still answers 500 "failed to probe video", the video is
+  re-encoded from scratch and the upload is retried once.
+- Uploads send explicit Content-Length; empty DID sessions are rejected early.
+
+Also included:
+- "Match text to video" grounding, "Use topic" / "Use heading" toggles,
+  "Text on video" toggle for clean reels with no burned overlay.
+- The caption URL is pinned to the clip actually being posted.
+- Heading is derived after the caption and cross-checked against it.
+- Video context (title, description, transcript) is fetched on demand and
+  fed to every prompt, so the AI writes about the actual clip.
+
+Added in this revision:
+- Audible ding on every successful post, on every platform.
+  play_ding() now chains winsound, system sound players (paplay, pw-play,
+  aplay, afplay), ffplay with a synthesised tone, then the terminal bell,
+  and the Tk bell is rung on the UI thread. Previously it was winsound-only
+  with a terminal-bell fallback, which was silent in a GUI on Linux/macOS.
 """
 
 import hashlib
+import html as htmllib
 import json, math, os, random, re, shutil, subprocess, sys
 import textwrap, threading, time, traceback, webbrowser
 from datetime import datetime, timezone, timedelta
@@ -99,6 +122,48 @@ ORIENTATIONS = ["9:16 Reel (1080x1920)", "9:16 Reel (720x1280)", "1:1 Square (10
 
 VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv",
               ".m4v", ".ts", ".3gp", ".wmv", ".mpeg", ".mpg")
+
+# Bluesky hard ceiling for the video service (3 minutes); keep one second of headroom.
+BSKY_MAX_SECONDS = 179.0
+
+# How much transcript text is kept as AI context.
+TRANSCRIPT_MAX_CHARS = 1500
+
+# Words that carry no topical meaning when judging caption/tag relevance.
+STOPWORDS = {
+    "the", "and", "for", "with", "from", "this", "that", "you", "your", "his",
+    "her", "its", "our", "their", "are", "was", "were", "have", "has", "had",
+    "will", "would", "can", "could", "should", "about", "into", "over", "under",
+    "then", "than", "them", "they", "there", "here", "what", "when", "where",
+    "which", "while", "just", "like", "make", "made", "very", "much", "more",
+    "most", "some", "any", "all", "out", "off", "own", "too", "also", "been",
+    "being", "does", "did", "doing", "how", "why", "who", "new", "now", "one",
+    "two", "get", "got", "watch", "video", "official", "full", "best", "top",
+    "going", "gonna", "yeah", "okay", "well", "right", "know", "think", "want",
+    "look", "come", "here", "say", "said", "says", "really", "actually",
+}
+
+# Description lines that are housekeeping, not content.
+DESC_NOISE_PREFIXES = (
+    "subscribe", "follow", "buy", "stream", "download", "listen", "pre-order",
+    "preorder", "available now", "out now", "credits", "credit", "shot by",
+    "edited by", "produced by", "directed by", "mixed by", "mastered by",
+    "join", "support", "patreon", "merch", "tour", "tickets", "spotify",
+    "apple music", "instagram", "tiktok", "facebook", "twitter", "website",
+)
+
+# System alert sounds tried in order for the post ding.
+SOUND_FILES = (
+    "/usr/share/sounds/freedesktop/stereo/complete.oga",
+    "/usr/share/sounds/freedesktop/stereo/bell.oga",
+    "/usr/share/sounds/freedesktop/stereo/message.oga",
+    "/usr/share/sounds/gnome/default/alerts/glass.ogg",
+    "/usr/share/sounds/sound-icons/prompt.wav",
+    "/usr/share/sounds/alsa/Front_Center.wav",
+    "/System/Library/Sounds/Glass.aiff",
+    "/System/Library/Sounds/Ping.aiff",
+    "/System/Library/Sounds/Tink.aiff",
+)
 
 # ---- EXPANDED QUERY POOLS (12 categories) --------------------------------
 TRENDING_TOPIC_POOLS = [
@@ -188,16 +253,20 @@ LANG_STRINGS = {
         "lbl_provider": "Provider:", "lbl_base_url": "Base URL:",
         "lbl_api_key": "API Key:", "lbl_model": "Model:",
         "lbl_list_models": "🔍 Models",
-        "lbl_topic": "Topic (blank → AI picks):",
-        "lbl_heading": "Heading (blank → AI writes):",
+        "lbl_topic": "Topic (blank → from video):",
+        "lbl_heading": "Heading (blank → from video):",
         "lbl_hashtags": "Tags:", "lbl_target": "Length (sec):",
         "lbl_orientation": "Format:", "lbl_interval": "Posts / hr:",
         "lbl_news_url": "News URL:", "lbl_video_url": "Video URL:",
         "lbl_manual_query": "Manual query:",
         "lbl_account_name": "Account name:",
         "lbl_instructions": "Extra AI instructions:",
-        "lbl_post_text": "Caption (blank → AI writes):",
+        "lbl_post_text": "Caption (blank → from video):",
         "lbl_queries": "One query per line:",
+        "chk_match_video": "🎬 Match text to video",
+        "chk_overlay": "🅰️ Text on video",
+        "chk_use_topic": "🎯 Use topic",
+        "chk_use_heading": "📝 Use heading",
         "chk_video_url": "🎥 Video URL in caption",
         "chk_news_url": "📰 News URL in caption",
         "chk_auto_hashtags": "🏷️ AI hashtags",
@@ -231,16 +300,21 @@ LANG_STRINGS = {
         "help_text": (
             "Auto-Poster flow:\n"
             "1. Click POST NOW or START AUTO-POSTER.\n"
-            "2. Blank topic/heading/caption → AI writes them.\n"
-            "3. Trending YouTube videos fetched first; queries shuffled per launch.\n"
-            "4. Tick 'Video URL in caption' / 'News URL in caption' to auto-append URLs.\n"
-            "5. Reel defaults to 1:30 — change Length dropdown or Custom sec field.\n"
-            "6. Tick 'Post to ALL saved accounts' to fan out to every saved account.\n"
-            "7. Every video is de-duplicated by path + content MD5 + YouTube ID.\n"
-            "8. Daily Limits tab shows live countdown per platform until usable again.\n"
-            "9. Manual query field lets you search directly; AI kicks in if no results.\n"
-            "10. 'Test real post' sends an actual text post to verify connectivity.\n"
-            "11. Any video format works — auto-transcoded to MP4/H.264 for upload."
+            "2. Blank topic/heading/caption → taken from the video itself.\n"
+            "3. The clip's title, description and caption track feed the AI.\n"
+            "4. Tick 'Video URL in caption' / 'News URL in caption' to append URLs.\n"
+            "5. The video URL always follows the clip that is actually posted.\n"
+            "6. Reel defaults to 1:30 — change Length dropdown or Custom sec field.\n"
+            "7. Untick 'Text on video' to post clips with no burned-in overlay.\n"
+            "8. Tick 'Post to ALL saved accounts' to fan out to every saved account.\n"
+            "9. Every video is de-duplicated by path + content MD5 + YouTube ID.\n"
+            "10. Daily Limits tab shows live countdown per platform until usable again.\n"
+            "11. Manual query field lets you search directly; AI kicks in if no results.\n"
+            "12. 'Test real post' sends an actual text post to verify connectivity.\n"
+            "13. Any video format works — auto-transcoded to MP4/H.264 for upload.\n"
+            "14. Untick 'Use topic' / 'Use heading' to leave that field out entirely.\n"
+            "15. 'Match text to video' keeps caption and hashtags on the clip's topic.\n"
+            "16. A ding plays every time a post goes out successfully."
         ),
     },
 }
@@ -418,6 +492,17 @@ def extract_youtube_id(url):
     return m.group(1) if m else None
 
 
+def youtube_id_from_path(path):
+    if not path:
+        return None
+    m = re.search(r"(?:^|[/\\])src_([\w-]{6,20})\.", str(path))
+    return m.group(1) if m else None
+
+
+def looks_like_video_id(value):
+    return bool(value and re.fullmatch(r"[\w-]{6,20}", str(value)))
+
+
 def fmt_countdown(secs):
     secs = max(0, int(secs))
     h, rem = divmod(secs, 3600)
@@ -453,7 +538,6 @@ def _pick_fresh_queries(n=6):
     out = []
     seen = set()
 
-    # First: one query from each of n randomly chosen categories
     cats = random.sample(TRENDING_TOPIC_POOLS, k=min(n, len(TRENDING_TOPIC_POOLS)))
     for cat in cats:
         for q in random.sample(cat, k=len(cat)):
@@ -463,7 +547,6 @@ def _pick_fresh_queries(n=6):
                 out.append(q)
                 break
 
-    # Fill any remaining slots from the full pool
     remaining = [q for q in ALL_QUERY_POOL if q.lower() not in seen]
     random.shuffle(remaining)
     for q in remaining:
@@ -477,9 +560,12 @@ def _pick_fresh_queries(n=6):
 
 
 def _pick_random_category_query():
-    """Pick one random query from a random category — used by the refresher."""
     cat = random.choice(TRENDING_TOPIC_POOLS)
     return random.choice(cat)
+
+
+def strip_html(text):
+    return re.sub(r"(?s)<[^>]+>", " ", text or "")
 
 
 # ---------------------------------------------------------------------------
@@ -573,21 +659,55 @@ def ffmpeg_sync_args():
     return _FFMPEG_SYNC_ARGS
 
 
-def play_ding(freq=1200, dur=180):
-    try:
-        if HAS_WINSOUND:
+# ---------------------------------------------------------------------------
+# POST DING
+# ---------------------------------------------------------------------------
+def play_ding(freq=1180, dur=170):
+    """
+    Audible confirmation for a successful post. Tries, in order:
+    winsound (Windows), system sound players with a known alert file,
+    ffplay with a synthesised tone, then the terminal bell.
+    """
+    if HAS_WINSOUND:
+        try:
+            winsound.Beep(freq, dur)
+            return
+        except Exception:
+            pass
+        try:
+            winsound.MessageBeep(winsound.MB_ICONASTERISK)
+            return
+        except Exception:
+            pass
+
+    devnull = subprocess.DEVNULL
+    players = (("paplay", ()), ("pw-play", ()), ("aplay", ()), ("afplay", ()))
+    for name, extra in players:
+        exe = shutil.which(name)
+        if not exe:
+            continue
+        for snd in SOUND_FILES:
+            if not os.path.isfile(snd):
+                continue
             try:
-                winsound.Beep(freq, dur)
+                subprocess.run([exe, *extra, snd], stdout=devnull,
+                               stderr=devnull, timeout=5)
                 return
             except Exception:
-                pass
-            try:
-                winsound.MessageBeep(winsound.MB_ICONASTERISK)
-                return
-            except Exception:
-                pass
-    except Exception:
-        pass
+                continue
+
+    ffplay = shutil.which("ffplay")
+    if ffplay:
+        try:
+            subprocess.run(
+                [ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet",
+                 "-f", "lavfi", "-i",
+                 f"sine=frequency={freq}:duration={dur / 1000.0}"],
+                stdout=devnull, stderr=devnull, timeout=6)
+            return
+        except Exception:
+            pass
+
     try:
         sys.stdout.write("\a")
         sys.stdout.flush()
@@ -768,6 +888,7 @@ class SocialSlapApp(tk.Tk):
         self._internet_lock = threading.Lock()
         self._render_lock = threading.Lock()
         self._in_flight_lock = threading.Lock()
+        self._meta_lock = threading.Lock()
         self._in_flight = set()
         self._media_busy = threading.Event()
         self._cycle_busy = threading.Event()
@@ -784,6 +905,7 @@ class SocialSlapApp(tk.Tk):
         self._working_invidious = None
         self._working_piped = None
         self._query_refresh_thread = None
+        self.video_meta = {}
 
         self._build_vars()
         self._configure_ttk_base()
@@ -803,6 +925,8 @@ class SocialSlapApp(tk.Tk):
         self._start_query_refresher()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._refresh_queries_on_launch()
+        self._sync_topic_heading_state()
+        self._bind_video_source(self.video_path.get(), self.video_url.get())
 
     # -----------------------------------------------------------------------
     # TOOLING / FONT / THEME / I18N
@@ -829,6 +953,7 @@ class SocialSlapApp(tk.Tk):
         rt, _ = pick_js_runtime()
         if rt:
             self._log(f"🔧 JS runtime: {rt}")
+        self._log(f"🔔 Post ding: {'winsound' if HAS_WINSOUND else 'system player'}")
 
     def _detect_font(self):
         for f in ("Segoe UI", "DejaVu Sans", "Helvetica Neue", "Arial"):
@@ -897,6 +1022,11 @@ class SocialSlapApp(tk.Tk):
 
         self.topic = tk.StringVar(value=c.get("topic", ""))
         self.video_heading = tk.StringVar(value=c.get("video_heading", ""))
+        self.use_topic = tk.BooleanVar(value=bool(c.get("use_topic", True)))
+        self.use_heading = tk.BooleanVar(value=bool(c.get("use_heading", True)))
+        self.match_video_text = tk.BooleanVar(
+            value=bool(c.get("match_video_text", True)))
+        self.burn_overlay = tk.BooleanVar(value=bool(c.get("overlay_text", True)))
         self.hashtag_count = tk.IntVar(value=int(c.get("hashtag_count", 5)))
         self.video_target = tk.StringVar(value=c.get("video_target", DEFAULT_TARGET))
         self.custom_target = tk.StringVar(value=c.get("custom_target", ""))
@@ -910,6 +1040,9 @@ class SocialSlapApp(tk.Tk):
         self.sched_text = tk.StringVar(value="")
         self.used_label = tk.StringVar(value="")
         self.stats_var = tk.StringVar(value="")
+
+        self.current_video_id = None
+        self.url_video_path = None
 
         self.inc_video_url = tk.BooleanVar(value=c.get("include_video_url", True))
         self.inc_news_url = tk.BooleanVar(value=c.get("include_news_url", True))
@@ -965,6 +1098,10 @@ class SocialSlapApp(tk.Tk):
                 "ai_model": self.ai_model.get().strip(),
                 "topic": self.topic.get().strip(),
                 "video_heading": self.video_heading.get().strip(),
+                "use_topic": bool(self.use_topic.get()),
+                "use_heading": bool(self.use_heading.get()),
+                "match_video_text": bool(self.match_video_text.get()),
+                "overlay_text": bool(self.burn_overlay.get()),
                 "hashtag_count": int(self.hashtag_count.get()),
                 "video_target": self._resolve_target(),
                 "custom_target": self.custom_target.get().strip(),
@@ -1007,14 +1144,18 @@ class SocialSlapApp(tk.Tk):
         self.ai_model.set(data.get("ai_model", "llama3.1"))
         self.topic.set(data.get("topic", ""))
         self.video_heading.set(data.get("video_heading", ""))
+        self.use_topic.set(bool(data.get("use_topic", True)))
+        self.use_heading.set(bool(data.get("use_heading", True)))
+        self.match_video_text.set(bool(data.get("match_video_text", True)))
+        self.burn_overlay.set(bool(data.get("overlay_text", True)))
         self.hashtag_count.set(int(data.get("hashtag_count", 5)))
         self.video_target.set(data.get("video_target", DEFAULT_TARGET))
         self.custom_target.set(data.get("custom_target", ""))
         self.orientation.set(data.get("video_orientation", ORIENTATIONS[0]))
         self.posts_per_hour.set(max(1, int(data.get("posts_per_hour", 4))))
         self.news_url.set(data.get("news_article_url", ""))
-        self.video_url.set(data.get("video_source_url", ""))
         self.video_path.set(data.get("video_path", ""))
+        self.video_url.set(data.get("video_source_url", ""))
 
         self.inc_video_url.set(bool(data.get("include_video_url", True)))
         self.inc_news_url.set(bool(data.get("include_news_url", True)))
@@ -1049,6 +1190,8 @@ class SocialSlapApp(tk.Tk):
         self._on_provider_change(force_defaults=False)
         self._on_platform_change()
         self._update_rate_label()
+        self._sync_topic_heading_state()
+        self._bind_video_source(self.video_path.get(), self.video_url.get())
         theme = data.get("current_theme", DEFAULT_THEME)
         if theme in BADASS_THEMES:
             self.apply_badass_theme(theme)
@@ -1093,9 +1236,11 @@ class SocialSlapApp(tk.Tk):
                                  bordercolor=c["border"], selectbackground=c["select"],
                                  selectforeground=c["bg"], padding=2)
             self.style.map(w,
-                           fieldbackground=[("readonly", c["input_bg"]),
+                           fieldbackground=[("disabled", c["panel"]),
+                                            ("readonly", c["input_bg"]),
                                             ("!disabled", c["input_bg"])],
-                           foreground=[("!disabled", c["input_fg"])])
+                           foreground=[("disabled", c["muted"]),
+                                       ("!disabled", c["input_fg"])])
         self.style.configure("TNotebook", background=c["bg"], borderwidth=0)
         self.style.configure("TNotebook.Tab", background=c["card"], foreground=c["muted"],
                              padding=(10, 5), borderwidth=0)
@@ -1269,10 +1414,604 @@ class SocialSlapApp(tk.Tk):
             pass
 
     # -----------------------------------------------------------------------
+    # POST DING
+    # -----------------------------------------------------------------------
+    def _post_ding(self):
+        """Ring on the UI thread and play an audible alert off-thread."""
+        try:
+            self.after(0, self._ui_bell)
+        except Exception:
+            pass
+        try:
+            threading.Thread(target=play_ding, daemon=True).start()
+        except Exception:
+            play_ding()
+
+    def _ui_bell(self):
+        try:
+            self.bell()
+        except Exception:
+            pass
+
+    # -----------------------------------------------------------------------
+    # VIDEO SELECTION / URL BINDING
+    # -----------------------------------------------------------------------
+    def _bind_video_source(self, path, url=None):
+        """Bind the URL record to this specific file. Stale URLs are dropped."""
+        path = path or ""
+        vid = extract_youtube_id(url or "") or youtube_id_from_path(path)
+        self.current_video_id = vid
+        self.url_video_path = path if path else None
+        if not path:
+            return
+        if vid:
+            canonical = f"https://www.youtube.com/watch?v={vid}"
+            if self.video_url.get().strip() != canonical:
+                self.video_url.set(canonical)
+        elif url:
+            self.video_url.set(url)
+        else:
+            self.video_url.set("")
+
+    def _set_current_video(self, path, url=None):
+        self.video_path.set(path or "")
+        self._bind_video_source(path, url)
+        self._snapshot_cfg()
+
+    def _apply_video_selection(self, path, url=None):
+        def apply():
+            if self._closing:
+                return
+            self._set_current_video(path, url)
+        try:
+            self.after(0, apply)
+        except Exception:
+            pass
+
+    def _resolve_video_url(self, path):
+        """The URL of the clip actually being posted."""
+        vid = self.current_video_id or youtube_id_from_path(path)
+        if vid:
+            return f"https://www.youtube.com/watch?v={vid}"
+        if path and self.url_video_path == path:
+            return self.video_url.get().strip()
+        return ""
+
+    # -----------------------------------------------------------------------
+    # TOPIC / HEADING GATING
+    # -----------------------------------------------------------------------
+    def _sync_topic_heading_state(self):
+        pairs = ((getattr(self, "topic_entry", None), self.use_topic.get()),
+                 (getattr(self, "heading_entry", None), self.use_heading.get()))
+        for widget, enabled in pairs:
+            if widget is None:
+                continue
+            try:
+                widget.configure(state="normal" if enabled else "disabled")
+            except Exception:
+                pass
+        try:
+            self.bg_topic_btn.configure(
+                state="normal" if self.use_topic.get() else "disabled")
+        except Exception:
+            pass
+
+    def _on_use_toggle(self):
+        self._sync_topic_heading_state()
+        self._snapshot_cfg()
+
+    def _overlay_text(self, path=None):
+        """Text burned into the reel band. Empty string means no overlay."""
+        if not self.burn_overlay.get():
+            return ""
+        if self.use_heading.get():
+            h = self.video_heading.get().strip()
+            if h:
+                return h
+        if self.use_topic.get():
+            t = self.topic.get().strip()
+            if t:
+                return t
+        if self.match_video_text.get():
+            meta = self._video_meta(path) if path else (self.video_meta or {})
+            t = self._clean_title(meta.get("title") or "")
+            if t:
+                return clip_text(t, 80)
+        return "Viral Reel"
+
+    # -----------------------------------------------------------------------
+    # VIDEO CONTENT  (title / description / transcript grounding)
+    # -----------------------------------------------------------------------
+    def _clean_title(self, text):
+        t = text or ""
+        t = re.sub(r"\((?:[^()]*)\)", " ", t)
+        t = re.sub(r"\[[^\]]*\]", " ", t)
+        t = re.sub(r"[#@][\w-]+", " ", t)
+        t = re.sub(r"https?://\S+", " ", t)
+        for junk in ("official music video", "official video", "official audio",
+                     "lyric video", "lyrics", "full video", "full hd", "hd", "4k",
+                     "8k", "official", "video", "audio", "m/v", "mv"):
+            t = re.sub(rf"\b{re.escape(junk)}\b", " ", t, flags=re.I)
+        t = re.sub(r"[^\w\s'&:,\-\.]", " ", t)
+        t = re.sub(r"\s+", " ", t).strip(" -–|·.,")
+        return t[:120]
+
+    def _clean_description(self, text, limit=320):
+        t = re.sub(r"https?://\S+", " ", text or "")
+        t = re.sub(r"[#@][\w-]+", " ", t)
+        t = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", " ", t)
+        t = re.sub(r"\s+", " ", t).strip()
+        keep = []
+        for sentence in re.split(r"(?<=[\.\!\?])\s+", t):
+            s = sentence.strip()
+            if len(s) < 25:
+                continue
+            low = s.lower()
+            if any(low.startswith(p) for p in DESC_NOISE_PREFIXES):
+                continue
+            keep.append(s)
+            if len(" ".join(keep)) >= limit:
+                break
+        out = " ".join(keep).strip() or t
+        return clip_text(out, limit)
+
+    def _clean_transcript(self, raw, limit=TRANSCRIPT_MAX_CHARS):
+        """Strip VTT/SRT framing and rolling-caption duplicates."""
+        lines, seen, total = [], set(), 0
+        for line in (raw or "").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            upper = s.upper()
+            if upper.startswith(("WEBVTT", "KIND:", "LANGUAGE:", "NOTE", "STYLE")):
+                continue
+            if "-->" in s or re.fullmatch(r"\d+", s):
+                continue
+            s = re.sub(r"<[^>]+>", "", s)
+            s = re.sub(r"\{[^}]*\}", "", s)
+            s = re.sub(r"\[[^\]]*\]", "", s)
+            s = re.sub(r"&[a-z]+;", " ", s)
+            s = re.sub(r"\s+", " ", s).strip()
+            if len(s) < 3:
+                continue
+            key = s.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            lines.append(s)
+            total += len(s) + 1
+            if total >= limit:
+                break
+        return clip_text(" ".join(lines), limit)
+
+    def _meta_key_for(self, path, vid=None):
+        if vid:
+            return vid
+        if path:
+            got = youtube_id_from_path(path)
+            if got:
+                return got
+        if self.video_url.get():
+            got = extract_youtube_id(self.video_url.get())
+            if got:
+                return got
+        return path or ""
+
+    def _meta_cache_path(self, key):
+        safe = re.sub(r"[^\w-]", "_", key)[:60]
+        return CACHE_DIR / f"meta_{safe}.json"
+
+    def _load_meta_cache(self, key):
+        data = load_json(self._meta_cache_path(key), None)
+        return data if isinstance(data, dict) else None
+
+    def _save_meta_cache(self, key, data):
+        save_json(self._meta_cache_path(key), data)
+
+    def _meta_from_html(self, html_text):
+        """Pull title/description/keywords out of meta tags, whichever order."""
+        out = {}
+        for tag in re.findall(r"<meta\b[^>]*>", html_text or "", re.I):
+            attrs = {}
+            for k, v in re.findall(r"([\w:-]+)\s*=\s*[\"']([^\"']*)[\"']", tag):
+                attrs[k.lower()] = v
+            name = (attrs.get("property") or attrs.get("name") or "").lower()
+            content = attrs.get("content") or ""
+            if not content:
+                continue
+            if name in ("og:title", "twitter:title", "title") and "title" not in out:
+                out["title"] = htmllib.unescape(content)
+            elif name in ("og:description", "twitter:description",
+                          "description") and "description" not in out:
+                out["description"] = htmllib.unescape(content)
+            elif name in ("keywords", "video:tag") and "keywords" not in out:
+                out["keywords"] = htmllib.unescape(content)
+        return out
+
+    def _fetch_video_page_meta(self, vid):
+        """oEmbed + watch page. Works without any API instance."""
+        out = {}
+        if not requests:
+            return out
+        watch = f"https://www.youtube.com/watch?v={vid}"
+        ua = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/122.0 Safari/537.36")
+
+        try:
+            r = requests.get("https://www.youtube.com/oembed",
+                             params={"url": watch, "format": "json"},
+                             headers={"User-Agent": ua}, timeout=(5, 10))
+            if r.status_code == 200:
+                d = r.json()
+                if d.get("title"):
+                    out["title"] = d["title"]
+                if d.get("author_name"):
+                    out["channel"] = d["author_name"]
+        except Exception:
+            pass
+
+        try:
+            r = requests.get(watch, headers={"User-Agent": ua,
+                                             "Accept-Language": "en-US,en;q=0.9"},
+                             timeout=(6, 15))
+            if r.status_code == 200:
+                page = r.text[:600000]
+                scraped = self._meta_from_html(page)
+                if scraped.get("title") and not out.get("title"):
+                    out["title"] = scraped["title"]
+                if scraped.get("description") and not out.get("description"):
+                    out["description"] = scraped["description"]
+                if scraped.get("keywords"):
+                    out["tags"] = [t.strip() for t in scraped["keywords"].split(",")
+                                   if t.strip()][:20]
+                if not out.get("description"):
+                    m = re.search(r'"shortDescription":"(.*?)","isCrawlable"', page)
+                    if m:
+                        try:
+                            out["description"] = json.loads(f'"{m.group(1)}"')
+                        except Exception:
+                            pass
+                if not out.get("title"):
+                    m = re.search(r"<title[^>]*>(.*?)</title>", page, re.I | re.S)
+                    if m:
+                        out["title"] = htmllib.unescape(
+                            re.sub(r"\s*-\s*YouTube\s*$", "", m.group(1).strip()))
+        except Exception:
+            pass
+        return out
+
+    def _fetch_video_transcript(self, vid):
+        """Caption track via Invidious, then yt-dlp auto-subs."""
+        if requests:
+            bases = ([self._working_invidious] if self._working_invidious else []) \
+                + INVIDIOUS_INSTANCES
+            for base in bases:
+                try:
+                    r = requests.get(f"{base}/api/v1/captions/{vid}", timeout=(5, 10))
+                    if r.status_code >= 300:
+                        continue
+                    tracks = (r.json() or {}).get("captions") or []
+                    if not tracks:
+                        continue
+                    track = next((t for t in tracks
+                                  if str(t.get("language_code", "")).lower()
+                                  .startswith("en")), tracks[0])
+                    url = track.get("url") or ""
+                    if not url:
+                        continue
+                    if url.startswith("/"):
+                        url = base + url
+                    r2 = requests.get(url, timeout=(5, 15))
+                    if r2.status_code >= 300:
+                        continue
+                    text = self._clean_transcript(r2.text)
+                    if text:
+                        self._working_invidious = base
+                        return text
+                except Exception:
+                    continue
+
+        if shutil.which("yt-dlp"):
+            try:
+                tpl = str(CACHE_DIR / f"cap_{vid}.%(ext)s")
+                for old in CACHE_DIR.glob(f"cap_{vid}*"):
+                    try:
+                        old.unlink()
+                    except Exception:
+                        pass
+                cmd = ["yt-dlp", "--no-warnings", "--skip-download",
+                       "--write-auto-subs", "--write-subs",
+                       "--sub-langs", "en.*,en,en-US", "--sub-format", "vtt",
+                       "--socket-timeout", "8", "-o", tpl,
+                       f"https://www.youtube.com/watch?v={vid}"]
+                subprocess.run(cmd, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, timeout=45)
+                files = sorted(CACHE_DIR.glob(f"cap_{vid}*.vtt"))
+                if files:
+                    text = self._clean_transcript(
+                        files[0].read_text(errors="ignore"))
+                    for f in files:
+                        try:
+                            f.unlink()
+                        except Exception:
+                            pass
+                    if text:
+                        return text
+            except Exception:
+                pass
+        return ""
+
+    def _fetch_video_meta(self, vid):
+        meta = {}
+        if requests:
+            bases = ([self._working_invidious] if self._working_invidious else []) \
+                + INVIDIOUS_INSTANCES
+            for base in bases:
+                try:
+                    r = requests.get(f"{base}/api/v1/videos/{vid}", timeout=(5, 10))
+                    if r.status_code >= 300:
+                        continue
+                    d = r.json()
+                    if not isinstance(d, dict):
+                        continue
+                    meta = {
+                        "title": d.get("title") or "",
+                        "description": d.get("description") or "",
+                        "channel": d.get("author") or "",
+                        "category": d.get("genre") or "",
+                        "tags": [t for t in (d.get("keywords") or []) if t][:20],
+                    }
+                    if meta["title"]:
+                        break
+                except Exception:
+                    continue
+
+            if not meta.get("title"):
+                bases = ([self._working_piped] if self._working_piped else []) \
+                    + PIPED_INSTANCES
+                for base in bases:
+                    try:
+                        r = requests.get(f"{base}/streams/{vid}", timeout=(5, 10))
+                        if r.status_code >= 300:
+                            continue
+                        d = r.json()
+                        if not isinstance(d, dict):
+                            continue
+                        meta = {
+                            "title": d.get("title") or "",
+                            "description": strip_html(d.get("description") or ""),
+                            "channel": d.get("uploader") or "",
+                            "category": d.get("category") or "",
+                            "tags": [t for t in (d.get("tags") or []) if t][:20],
+                        }
+                        if meta["title"]:
+                            break
+                    except Exception:
+                        continue
+
+        if not meta.get("title"):
+            page = self._fetch_video_page_meta(vid)
+            if page:
+                meta = {
+                    "title": page.get("title") or "",
+                    "description": page.get("description") or "",
+                    "channel": page.get("channel") or "",
+                    "category": "",
+                    "tags": page.get("tags") or [],
+                }
+
+        if not meta.get("title") and shutil.which("yt-dlp"):
+            try:
+                cmd = ["yt-dlp", "--no-warnings", "--no-playlist", "--skip-download",
+                       "--socket-timeout", "8", "--dump-single-json",
+                       f"https://www.youtube.com/watch?v={vid}"]
+                p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   timeout=30)
+                if p.returncode == 0:
+                    d = json.loads((p.stdout or b"{}").decode(errors="ignore") or "{}")
+                    meta = {
+                        "title": d.get("title") or "",
+                        "description": d.get("description") or "",
+                        "channel": d.get("uploader") or "",
+                        "category": (d.get("categories") or [""])[0],
+                        "tags": [t for t in (d.get("tags") or []) if t][:20],
+                    }
+            except Exception:
+                pass
+
+        if meta.get("title") or meta.get("description"):
+            transcript = self._fetch_video_transcript(vid)
+            if transcript:
+                meta["transcript"] = transcript
+        return meta
+
+    def _video_meta(self, path=None, vid=None, force=False):
+        """
+        Resolve context for this clip. Derives the id itself and fetches when
+        the cache is empty, so callers can pass a path alone.
+        """
+        key = self._meta_key_for(path, vid)
+        if not key:
+            return {}
+        vid = vid or (key if looks_like_video_id(key) else None)
+
+        with self._meta_lock:
+            if not force and self.video_meta.get("_key") == key:
+                return self.video_meta
+
+        data = {} if force else dict(self._load_meta_cache(key) or {})
+
+        if vid and (force or not data.get("title")):
+            self._set_activity("🏷 Reading what the video is about…")
+            fetched = self._fetch_video_meta(vid)
+            for k, v in fetched.items():
+                if v and not data.get(k):
+                    data[k] = v
+            if data.get("title") or data.get("description") or data.get("transcript"):
+                self._save_meta_cache(key, data)
+                self._log(f"🏷 Video context: "
+                          f"{clip_text(self._clean_title(data.get('title')), 70)}"
+                          f"{' + transcript' if data.get('transcript') else ''}")
+
+        if vid and not data.get("transcript") and data.get("title"):
+            tr = self._fetch_video_transcript(vid)
+            if tr:
+                data["transcript"] = tr
+                self._save_meta_cache(key, data)
+                self._log("🏷 Transcript added.")
+
+        data["_key"] = key
+        data["title"] = self._clean_title(data.get("title") or "")
+        data["description"] = self._clean_description(data.get("description") or "")
+        if data.get("transcript"):
+            data["transcript"] = self._clean_transcript(data["transcript"])
+        with self._meta_lock:
+            self.video_meta = data
+
+        if not data["title"] and not data["description"] and not data.get("transcript"):
+            self._log("   ⚠️ No readable video context — caption will be generic.")
+        return data
+
+    def _prefetch_meta(self, vid, path):
+        def worker():
+            try:
+                key = self._meta_key_for(path, vid)
+                cached = self._load_meta_cache(key)
+                if cached and cached.get("title"):
+                    with self._meta_lock:
+                        self.video_meta = dict(cached, _key=key)
+                    return
+                self._video_meta(path, vid)
+            except Exception:
+                pass
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _topic_from_meta(self, meta):
+        title = self._clean_title(meta.get("title") or "")
+        if title:
+            return " ".join(title.split()[:12])
+        transcript = meta.get("transcript") or ""
+        if transcript:
+            words = [w for w in re.findall(r"[A-Za-z]{4,}", transcript)
+                     if w.lower() not in STOPWORDS]
+            if words:
+                return " ".join(words[:8])
+        return ""
+
+    def _caption_from_meta(self, meta, cue="", heading=""):
+        title = self._clean_title(meta.get("title") or "") or cue
+        desc = self._clean_description(meta.get("description") or "")
+        if not desc and meta.get("transcript"):
+            desc = clip_text(self._clean_transcript(meta["transcript"], 220), 220)
+        parts = []
+        if title and title.lower() != (heading or "").lower():
+            parts.append(title.rstrip(".") + ".")
+        if desc:
+            parts.append(desc)
+        if not parts and title:
+            parts.append(title.rstrip(".") + ".")
+        return " ".join(p for p in parts if p).strip()
+
+    def _tags_from_meta(self, meta, count):
+        out, seen = [], set()
+
+        def add(raw):
+            tag = re.sub(r"[^\w]", "", (raw or "").lower())
+            if len(tag) < 3 or len(tag) > 24 or tag in seen or tag in STOPWORDS:
+                return
+            seen.add(tag)
+            out.append("#" + tag)
+
+        for t in meta.get("tags") or []:
+            add(t)
+            if len(out) >= count:
+                return out[:count]
+        add(meta.get("category") or "")
+        for word in re.findall(r"[A-Za-z]{5,}", meta.get("title") or ""):
+            add(word)
+            if len(out) >= count:
+                break
+        if len(out) < count and meta.get("transcript"):
+            for word in re.findall(r"[A-Za-z]{6,}", meta["transcript"]):
+                add(word)
+                if len(out) >= count:
+                    break
+        return out[:count]
+
+    def _meta_haystack(self, meta):
+        return " ".join([
+            meta.get("title") or "", meta.get("description") or "",
+            meta.get("category") or "", " ".join(meta.get("tags") or []),
+            meta.get("transcript") or "",
+            self.topic.get(), self.video_heading.get(),
+        ]).lower()
+
+    def _context_depth(self, meta):
+        depth = 0
+        if meta.get("title"):
+            depth += 1
+        if meta.get("description"):
+            depth += 1
+        if meta.get("transcript"):
+            depth += 1
+        return depth
+
+    def _matches_video(self, text, meta, need=2):
+        if not text or not meta:
+            return True
+        hay = self._meta_haystack(meta)
+        if not hay.strip():
+            return True
+        need = max(1, min(need, self._context_depth(meta)))
+        words = {w for w in re.findall(r"[a-z]{4,}", text.lower())
+                 if w not in STOPWORDS}
+        return sum(1 for w in words if w in hay) >= need
+
+    def _heading_from_caption(self, caption, meta, cue="", cfg=None):
+        title = self._clean_title(meta.get("title") or "")
+        if title:
+            return title
+        first = re.split(r"(?<=[\.\!\?])\s+", (caption or "").strip())
+        first = self._clean_title(first[0]) if first else ""
+        if first:
+            return " ".join(first.split()[:8])
+        if cfg:
+            return self._ai_generate_heading(cfg, "", cue, meta)
+        return cue or "Viral Reel"
+
+    def _ensure_caption_matches_heading(self, caption, heading):
+        if not caption or not heading:
+            return caption
+        hw = {w for w in re.findall(r"[a-z]{4,}", heading.lower())
+              if w not in STOPWORDS}
+        if not hw:
+            return caption
+        cw = {w for w in re.findall(r"[a-z]{4,}", caption.lower())}
+        if hw & cw:
+            return caption
+        return f"{heading.rstrip('.')}. {caption}"
+
+    def _context_block(self, meta, desc_limit=300, transcript_limit=900):
+        ctx = []
+        if meta.get("title"):
+            ctx.append(f"Video title: {meta['title']}")
+        if meta.get("channel"):
+            ctx.append(f"Channel: {meta['channel']}")
+        if meta.get("category"):
+            ctx.append(f"Category: {meta['category']}")
+        if meta.get("tags"):
+            ctx.append("Video tags: " + ", ".join(meta["tags"][:12]))
+        if meta.get("description"):
+            ctx.append(f"Video description: {clip_text(meta['description'], desc_limit)}")
+        if meta.get("transcript"):
+            ctx.append(f"Transcript excerpt: "
+                       f"{clip_text(meta['transcript'], transcript_limit)}")
+        return "\n".join(ctx)
+
+    # -----------------------------------------------------------------------
     # DYNAMIC QUERIES
     # -----------------------------------------------------------------------
     def _refresh_queries_on_launch(self):
-        """Pick a genuinely different set of queries on every launch."""
         try:
             qs = _pick_fresh_queries(6)
             if getattr(self, "queries_text", None):
@@ -1625,16 +2364,41 @@ class SocialSlapApp(tk.Tk):
 
     def _build_campaign_panel(self, parent):
         p = self._panel(parent, "panel_campaign")
+
+        head_row = tk.Frame(p.body)
+        head_row.pack(fill="x", pady=(0, 3))
+        self._themed_tk.append((head_row, "frame"))
+        cm = ttk.Checkbutton(head_row, text=self._t("chk_match_video"),
+                             variable=self.match_video_text,
+                             command=self._snapshot_cfg)
+        cm.pack(side="left", padx=(0, 12))
+        self._reg(cm, "chk_match_video")
+        co = ttk.Checkbutton(head_row, text=self._t("chk_overlay"),
+                             variable=self.burn_overlay,
+                             command=self._snapshot_cfg)
+        co.pack(side="left", padx=(0, 12))
+        self._reg(co, "chk_overlay")
+        ct = ttk.Checkbutton(head_row, text=self._t("chk_use_topic"),
+                             variable=self.use_topic, command=self._on_use_toggle)
+        ct.pack(side="left", padx=(0, 12))
+        self._reg(ct, "chk_use_topic")
+        ch = ttk.Checkbutton(head_row, text=self._t("chk_use_heading"),
+                             variable=self.use_heading, command=self._on_use_toggle)
+        ch.pack(side="left")
+        self._reg(ch, "chk_use_heading")
+
         self._mk_label(p.body, "lbl_topic", "muted", font=(self.font_family, 8)).pack(fill="x")
         trow = tk.Frame(p.body)
         trow.pack(fill="x", pady=(0, 3))
         self._themed_tk.append((trow, "frame"))
-        ttk.Entry(trow, textvariable=self.topic).pack(side="left", fill="x", expand=True)
-        self._mk_button(trow, "btn_ai_topic", self._ai_pick_topic_click).pack(
-            side="left", padx=(3, 0))
+        self.topic_entry = ttk.Entry(trow, textvariable=self.topic)
+        self.topic_entry.pack(side="left", fill="x", expand=True)
+        self.bg_topic_btn = self._mk_button(trow, "btn_ai_topic", self._ai_pick_topic_click)
+        self.bg_topic_btn.pack(side="left", padx=(3, 0))
 
         self._mk_label(p.body, "lbl_heading", "muted", font=(self.font_family, 8)).pack(fill="x")
-        ttk.Entry(p.body, textvariable=self.video_heading).pack(fill="x", pady=(0, 4))
+        self.heading_entry = ttk.Entry(p.body, textvariable=self.video_heading)
+        self.heading_entry.pack(fill="x", pady=(0, 4))
 
         grid = tk.Frame(p.body)
         grid.pack(fill="x", pady=(0, 4))
@@ -1738,7 +2502,10 @@ class SocialSlapApp(tk.Tk):
         c0.grid(row=0, column=0, sticky="ew", padx=(0, 4))
         self._themed_tk.append((c0, "bgframe"))
         self._mk_label(c0, "lbl_video_url", "muted", font=(self.font_family, 8)).pack(fill="x")
-        ttk.Entry(c0, textvariable=self.video_url).pack(fill="x")
+        self.video_url_entry = ttk.Entry(c0, textvariable=self.video_url)
+        self.video_url_entry.pack(fill="x")
+        self.video_url_entry.bind("<FocusOut>", lambda e: self._on_url_edited())
+        self.video_url_entry.bind("<Return>", lambda e: self._on_url_edited())
 
         c1 = tk.Frame(row)
         c1.grid(row=0, column=1, sticky="ew")
@@ -2033,8 +2800,12 @@ class SocialSlapApp(tk.Tk):
         self._retranslate()
         self._snapshot_cfg()
 
+    def _on_url_edited(self):
+        self._bind_video_source(self.video_path.get(), self.video_url.get())
+        self._snapshot_cfg()
+
     # -----------------------------------------------------------------------
-    # QUERY REFRESHER  (waits 15 min, uses RANDOM category — never animals-only)
+    # QUERY REFRESHER
     # -----------------------------------------------------------------------
     def _start_query_refresher(self):
         if self._query_refresh_thread and self._query_refresh_thread.is_alive():
@@ -2044,7 +2815,6 @@ class SocialSlapApp(tk.Tk):
         self._query_refresh_thread.start()
 
     def _query_refresher_loop(self):
-        # Wait 15 minutes before the first refresh so launch queries are actually used
         first = True
         while not self._closing and not self.stop_event.is_set():
             delay = 900 if first else 3600
@@ -2060,7 +2830,6 @@ class SocialSlapApp(tk.Tk):
                 if not cfg.get("auto_refresh_queries", True):
                     continue
 
-                # Pick a RANDOM trending category — never the persisted topic
                 random_cat_query = _pick_random_category_query()
                 prompt = (
                     f"Generate 5 diverse YouTube search queries related to: "
@@ -2089,7 +2858,6 @@ class SocialSlapApp(tk.Tk):
                     self._log(f"🔄 Refreshed queries (topic: {random_cat_query}): "
                               f"{' | '.join(queries)}")
                 else:
-                    # Fallback: pick from pool so we never keep stale queries
                     qs = _pick_fresh_queries(6)
 
                     def apply2(q=qs):
@@ -2132,16 +2900,14 @@ class SocialSlapApp(tk.Tk):
         sel = self.lib_list.curselection()
         if not sel or sel[0] >= len(self.library):
             return
-        self.video_path.set(self.library[sel[0]])
-        self._snapshot_cfg()
+        self._set_current_video(self.library[sel[0]])
 
     def _pick_local_video(self):
         path = filedialog.askopenfilename(
             filetypes=[("Video", " ".join("*" + e for e in VIDEO_EXTS)),
                        ("All", "*.*")])
         if path:
-            self.video_path.set(path)
-            self._snapshot_cfg()
+            self._set_current_video(path)
 
     def _add_to_library(self):
         path = filedialog.askopenfilename(
@@ -2153,7 +2919,7 @@ class SocialSlapApp(tk.Tk):
         try:
             if Path(path).resolve() != dest.resolve():
                 shutil.copy2(path, dest)
-            self.video_path.set(str(dest))
+            self._set_current_video(str(dest))
             self._scan_library()
             self._refresh_library()
             self._log(f"➕ Library: {dest.name}")
@@ -2175,7 +2941,7 @@ class SocialSlapApp(tk.Tk):
         self.library = []
         vp = self.video_path.get()
         if vp and str(LIB_DIR) in vp:
-            self.video_path.set("")
+            self._set_current_video("")
         with self._rotation_lock:
             self.used = {p for p in self.used if str(LIB_DIR) not in p}
             save_json(USED_FILE, sorted(self.used))
@@ -2673,14 +3439,17 @@ class SocialSlapApp(tk.Tk):
         path = self._download_via_ytdlp_fast(vid)
         if path:
             self._log(f"   ✓ yt-dlp MP4: {Path(path).name}")
+            self._prefetch_meta(vid, path)
             return path
         path = self._download_via_invidious(vid)
         if path:
             self._log(f"   ✓ Direct Invidious MP4: {Path(path).name}")
+            self._prefetch_meta(vid, path)
             return path
         path = self._download_via_piped(vid)
         if path:
             self._log(f"   ✓ Direct Piped MP4: {Path(path).name}")
+            self._prefetch_meta(vid, path)
             return path
         raise RuntimeError(f"all download methods failed for {vid}")
 
@@ -2723,8 +3492,8 @@ class SocialSlapApp(tk.Tk):
                         self._set_activity(f"⬇ Downloading URL video {manual_vid}…")
                         path = self._download_video_by_id(manual_vid)
                         self._log(f"✅ Downloaded {Path(path).name}")
-                        self.after(0, lambda v=path: (self.video_path.set(v),
-                                                      self._snapshot_cfg()))
+                        self._apply_video_selection(
+                            path, f"https://www.youtube.com/watch?v={manual_vid}")
                         return path
                     except Exception as exc:
                         self._log(f"   manual URL failed: {exc}")
@@ -2751,9 +3520,8 @@ class SocialSlapApp(tk.Tk):
                             self._note_duplicate_skip(vid)
                             continue
                         self._log(f"✅ Trending downloaded: {Path(path).name}")
-                        self.after(0, lambda v=path, u=f"https://www.youtube.com/watch?v={vid}": (
-                            self.video_path.set(v), self.video_url.set(u),
-                            self._snapshot_cfg()))
+                        self._apply_video_selection(
+                            path, f"https://www.youtube.com/watch?v={vid}")
                         self._set_activity(f"✅ Trending: {vid}")
                         return path
 
@@ -2778,9 +3546,8 @@ class SocialSlapApp(tk.Tk):
                             self._note_duplicate_skip(vid)
                             continue
                         self._log(f"✅ Popular: {Path(path).name}")
-                        self.after(0, lambda v=path, u=f"https://www.youtube.com/watch?v={vid}": (
-                            self.video_path.set(v), self.video_url.set(u),
-                            self._snapshot_cfg()))
+                        self._apply_video_selection(
+                            path, f"https://www.youtube.com/watch?v={vid}")
                         return path
 
                 queries = list(cfg.get("search_queries") or [])
@@ -2812,9 +3579,8 @@ class SocialSlapApp(tk.Tk):
                             self._note_duplicate_skip(vid)
                             continue
                         self._log(f"✅ Downloaded {Path(path).name}")
-                        self.after(0, lambda v=path, u=f"https://www.youtube.com/watch?v={vid}": (
-                            self.video_path.set(v), self.video_url.set(u),
-                            self._snapshot_cfg()))
+                        self._apply_video_selection(
+                            path, f"https://www.youtube.com/watch?v={vid}")
                         self._set_activity(f"✅ Ready: {vid}")
                         return path
 
@@ -2836,17 +3602,15 @@ class SocialSlapApp(tk.Tk):
                     if self._is_video_used(path):
                         self._note_duplicate_skip(f"{title} (file)")
                         continue
-                    self.after(0, lambda v=path, u=f"https://www.youtube.com/watch?v={vid}": (
-                        self.video_path.set(v), self.video_url.set(u),
-                        self._snapshot_cfg()))
+                    self._apply_video_selection(
+                        path, f"https://www.youtube.com/watch?v={vid}")
                     self._log(f"✅ Fallback: {title}")
                     return path
 
                 self._log("⚠️ All online sources failed — generating local fallback reel.")
                 local_fb = self._generate_local_fallback_video("offline fallback")
                 if local_fb:
-                    self.after(0, lambda v=local_fb: (self.video_path.set(v),
-                                                     self._snapshot_cfg()))
+                    self._apply_video_selection(local_fb)
                     return local_fb
                 self._log("❌ No fresh video found.")
                 self._set_activity("❌ No video found")
@@ -2938,11 +3702,8 @@ class SocialSlapApp(tk.Tk):
                     if self._is_video_used(path) or self._is_vid_used(vid):
                         self._note_duplicate_skip(vid)
                         continue
-                    self.after(0, lambda v=path, u=f"https://www.youtube.com/watch?v={vid}": (
-                        self.video_path.set(v),
-                        self.video_url.set(u),
-                        self._snapshot_cfg()
-                    ))
+                    self._apply_video_selection(
+                        path, f"https://www.youtube.com/watch?v={vid}")
                     src_note = " (via AI fallback)" if used_ai_fallback else ""
                     self._log(f"✅ Downloaded {Path(path).name}{src_note}")
                     self._set_activity(f"✅ Ready: {vid}")
@@ -3053,7 +3814,7 @@ class SocialSlapApp(tk.Tk):
                           "messages": [{"role": "user", "content": prompt}],
                           "stream": False,
                           "options": {"num_predict": max_tokens}},
-                    timeout=(4, 60))
+                    timeout=(4, 90))
                 r.raise_for_status()
                 msg = (r.json().get("message") or {}).get("content")
                 if msg:
@@ -3065,7 +3826,7 @@ class SocialSlapApp(tk.Tk):
                     f"{base}/api/generate",
                     json={"model": model, "prompt": prompt, "stream": False,
                           "options": {"num_predict": max_tokens}},
-                    timeout=(4, 60))
+                    timeout=(4, 90))
                 r.raise_for_status()
                 return (r.json().get("response") or "").strip()
             except Exception:
@@ -3082,7 +3843,7 @@ class SocialSlapApp(tk.Tk):
                              "content-type": "application/json"},
                     json={"model": model, "max_tokens": max_tokens,
                           "messages": [{"role": "user", "content": prompt}]},
-                    timeout=(4, 60))
+                    timeout=(4, 90))
                 r.raise_for_status()
                 for p in r.json().get("content") or []:
                     if p.get("type") == "text" and p.get("text"):
@@ -3101,7 +3862,7 @@ class SocialSlapApp(tk.Tk):
                     url, params={"key": key},
                     json={"contents": [{"parts": [{"text": prompt}]}],
                           "generationConfig": {"maxOutputTokens": max_tokens}},
-                    timeout=(4, 60))
+                    timeout=(4, 90))
                 r.raise_for_status()
                 cands = r.json().get("candidates") or []
                 if cands:
@@ -3122,7 +3883,7 @@ class SocialSlapApp(tk.Tk):
                 f"{base}/chat/completions", headers=hdr,
                 json={"model": model, "max_tokens": max_tokens,
                       "messages": [{"role": "user", "content": prompt}]},
-                timeout=(4, 60))
+                timeout=(4, 90))
             r.raise_for_status()
             choices = r.json().get("choices") or []
             if choices:
@@ -3135,12 +3896,26 @@ class SocialSlapApp(tk.Tk):
     def _ai_pick_topic_click(self):
         self._snapshot_cfg()
         cfg = self._get_cfg()
+        path = self.video_path.get()
 
         def worker():
-            self._set_activity("🧠 AI picking trending topic…")
+            self._set_activity("🧠 Reading the video…")
+            meta = self._video_meta(path) if cfg.get("match_video_text", True) else {}
+            topic = self._topic_from_meta(meta) if meta else ""
+            if topic:
+                self.after(0, lambda: self.topic.set(topic))
+                self._log(f"🎯 Topic from video: {topic}")
+                self._set_activity(f"🎯 Topic: {topic}")
+                self._snapshot_cfg()
+                return
+            block = self._context_block(meta, desc_limit=200, transcript_limit=600)
             prompt = (
+                f"{block}\n"
+                "Suggest ONE short topic phrase (3-8 words) for this video. "
+                "Return ONLY the phrase, no quotes, no explanation."
+                if block else
                 "Suggest ONE viral, trending social-media video topic right now. "
-                "Return ONLY the topic as a short phrase (3-8 words), no quotes, no explanation."
+                "Return ONLY the topic as a short phrase (3-8 words), no quotes."
             )
             raw = self._call_ai_raw(prompt, cfg, max_tokens=40) or ""
             topic = raw.strip().strip('"').strip("'").splitlines()[0][:80] if raw else ""
@@ -3158,7 +3933,11 @@ class SocialSlapApp(tk.Tk):
 
         def worker():
             self._set_activity("🧠 AI generating search queries…")
-            topic = cfg.get("topic", "") or _pick_random_category_query()
+            topic = cfg.get("topic", "") if cfg.get("use_topic", True) else ""
+            if not topic and cfg.get("match_video_text", True):
+                topic = self._topic_from_meta(self._video_meta(self.video_path.get()))
+            if not topic:
+                topic = _pick_random_category_query()
             prompt = (
                 f"Generate 5 diverse YouTube search queries about: {topic}\n"
                 "Each query 2-5 words. Return ONLY the queries, one per line, "
@@ -3185,6 +3964,11 @@ class SocialSlapApp(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     def _ai_generate_topic_sync(self, cfg):
+        path = self.video_path.get()
+        if cfg.get("match_video_text", True) and path:
+            topic = self._topic_from_meta(self._video_meta(path))
+            if topic:
+                return topic
         prompt = (
             "Suggest ONE viral, trending social-media video topic right now. "
             "Return ONLY the topic as a short phrase (3-8 words), no quotes, no explanation."
@@ -3193,30 +3977,61 @@ class SocialSlapApp(tk.Tk):
         topic = raw.strip().strip('"').strip("'").splitlines()[0][:80] if raw else ""
         return topic or _pick_random_category_query()
 
-    def _ai_generate_heading(self, cfg, topic, cue):
+    def _ai_generate_heading(self, cfg, topic, cue, meta=None):
+        meta = meta or {}
+        block = self._context_block(meta, desc_limit=200, transcript_limit=500)
+        subject = topic or self._clean_title(meta.get("title") or "") or cue
         prompt = (
-            f"Write a short punchy social-media HEADING (max 8 words) about: {topic or cue}. "
-            "No hashtags, no quotes, no emoji. Just the heading."
+            (f"{block}\n" if block else "")
+            + f"Write a short punchy social-media HEADING (max 8 words) about: "
+              f"{subject}. Base it on the video. No hashtags, no quotes, no emoji. "
+              "Just the heading."
         )
         raw = self._call_ai_raw(prompt, cfg, max_tokens=40) or ""
         heading = raw.strip().strip('"').strip("'").splitlines()[0][:90] if raw else ""
-        return heading or topic or cue or "Viral Spotlight"
+        if heading and meta and not self._matches_video(heading, meta, need=1):
+            heading = ""
+        return heading or self._clean_title(meta.get("title") or "") or subject or "Viral Spotlight"
 
-    def _ai_generate_caption(self, cfg, topic, heading, cue):
+    def _ai_generate_caption(self, cfg, topic, heading, cue, meta=None):
+        meta = meta or {}
         extra = ""
         try:
             extra = self.instructions_text.get("1.0", "end").strip()
         except Exception:
             pass
-        prompt = (
-            f"Write a punchy social media caption for a video about: {topic or cue}.\n"
-            f"Heading: {heading}\n"
-            "Rules: 2-3 short sentences. No hashtags. No URLs. No quotes. "
-            f"Language: {cfg.get('language', 'English')}. {extra}"
-        )
-        raw = self._call_ai_raw(prompt, cfg, max_tokens=180) or ""
+
+        block = self._context_block(meta, desc_limit=400, transcript_limit=1200)
+        subject = topic or heading or self._clean_title(meta.get("title") or "") or cue \
+            or "a viral clip"
+
+        if block:
+            prompt = (
+                "You are writing a caption for this specific video. Here is what "
+                "the video actually contains:\n"
+                f"{block}\n\n"
+                f"Subject: {subject}\n"
+                f"Heading: {heading}\n"
+                "Rules: describe the concrete content above — what happens, what is "
+                "said, what is shown. Stay on the same subject as the heading. "
+                "2-3 short sentences. No hashtags. No URLs. No quotes. "
+                "No generic filler like 'amazing moment'.\n"
+                f"Language: {cfg.get('language', 'English')}. {extra}"
+            )
+        else:
+            prompt = (
+                f"Write a punchy social media caption about: {subject}.\n"
+                f"Heading: {heading}\n"
+                "Rules: 2-3 short sentences. No hashtags. No URLs. No quotes. "
+                f"Language: {cfg.get('language', 'English')}. {extra}"
+            )
+        raw = self._call_ai_raw(prompt, cfg, max_tokens=200) or ""
         body = raw.strip().strip('"').strip("'") if raw else ""
-        return body or f"Watch this amazing moment: {topic or cue or heading}!"
+        if body and meta and not self._matches_video(body, meta, need=2):
+            self._log("   ℹ️ AI caption drifted off-topic — using the video's own text.")
+            body = ""
+        return body or self._caption_from_meta(meta, cue, heading) \
+            or f"Watch this amazing moment: {subject}!"
 
     def _ai_tool_enhance(self, mode):
         self._snapshot_cfg()
@@ -3227,28 +4042,59 @@ class SocialSlapApp(tk.Tk):
 
         def worker():
             if mode == "caption":
-                topic = cfg.get("topic") or cfg.get("video_heading") or "viral clip"
-                text = self._ai_generate_caption(cfg, topic, cfg.get("video_heading", ""), "")
+                use_topic = bool(cfg.get("use_topic", True))
+                use_heading = bool(cfg.get("use_heading", True))
+                path = self.video_path.get()
+                meta = self._video_meta(path) if cfg.get("match_video_text", True) else {}
+                topic = cfg.get("topic", "") if use_topic else ""
+                if use_topic and not topic:
+                    topic = self._topic_from_meta(meta)
+                heading = cfg.get("video_heading", "") if use_heading else ""
+                if use_heading and not heading:
+                    heading = self._clean_title(meta.get("title") or "")
+                cue = self._extract_video_cue(path) if path else ""
+                text = self._ai_generate_caption(cfg, topic, heading, cue, meta)
+                if text and use_heading:
+                    text = self._ensure_caption_matches_heading(text, heading)
                 if text:
                     self._set_caption(text)
                     self._log("✍️ AI caption written.")
                 return
             if mode == "polish":
+                meta = self._video_meta(self.video_path.get()) \
+                    if cfg.get("match_video_text", True) else {}
+                ctx = ""
+                if meta.get("title"):
+                    ctx = f"\nStay on this video: {meta['title']}."
+                heading = self.video_heading.get().strip() \
+                    if cfg.get("use_heading", True) else ""
+                if heading:
+                    ctx += f"\nKeep it consistent with the heading: {heading}."
                 text = self._call_ai_raw(
-                    f"Rewrite this caption tighter and punchier. Keep the meaning:\n\n{body}",
-                    cfg, 200)
+                    f"Rewrite this caption tighter and punchier. Keep the meaning and "
+                    f"stay faithful to the video:\n\n{body}{ctx}", cfg, 200)
                 if text and not text.startswith("⚠️"):
+                    if heading:
+                        text = self._ensure_caption_matches_heading(text, heading)
                     self._set_caption(text)
                     self._log("💎 Caption polished.")
                 return
             if mode == "hashtags":
                 count = max(1, min(12, int(cfg.get("hashtag_count", 5))))
+                match = bool(cfg.get("match_video_text", True))
+                meta = self._video_meta(self.video_path.get()) if match else {}
                 clean = self._strip_hashtags(body)
-                tags = self._ai_generate_hashtags(cfg, cfg.get("video_heading", ""), clean,
-                                                  cfg.get("topic", ""),
-                                                  self._guess_stance(clean), count)
-                if not tags:
-                    tags = self._default_hashtags(cfg.get("topic", ""))[:count]
+                topic = cfg.get("topic", "") if cfg.get("use_topic", True) else ""
+                heading = cfg.get("video_heading", "") \
+                    if cfg.get("use_heading", True) else ""
+                tags = []
+                if match:
+                    tags += self._tags_from_meta(meta, count)
+                tags += self._ai_generate_hashtags(cfg, heading, clean, topic,
+                                                   self._guess_stance(clean), count, meta)
+                if len(tags) < count:
+                    tags += self._default_hashtags(topic or heading or meta.get("title"))
+                tags = list(dict.fromkeys(tags))[:count]
                 self._set_caption(self._insert_hashtags(clean, tags))
                 self._log(f"🏷️ {len(tags)} hashtags added.")
         threading.Thread(target=worker, daemon=True).start()
@@ -3296,13 +4142,17 @@ class SocialSlapApp(tk.Tk):
             return "howto"
         return "neutral"
 
-    def _ai_generate_hashtags(self, cfg, heading, text, topic, stance, count):
+    def _ai_generate_hashtags(self, cfg, heading, text, topic, stance, count, meta=None):
+        meta = meta or {}
+        block = self._context_block(meta, desc_limit=220, transcript_limit=500)
         prompt = (
             f"Return exactly {count} lowercase hashtags for this post. "
-            "Space separated, each starting with #, no prose, no punctuation.\n"
-            f"Stance: {stance}\nHeading: {heading}\nTopic: {topic}\nBody: {text[:600]}"
+            "Space separated, each starting with #, no prose, no punctuation. "
+            "Every hashtag must come from the video's actual subject matter.\n"
+            f"{block}\n"
+            f"Stance: {stance}\nHeading: {heading}\nTopic: {topic}\nBody: {text[:400]}"
         )
-        raw = self._call_ai_raw(prompt, cfg, max_tokens=100)
+        raw = self._call_ai_raw(prompt, cfg, max_tokens=110)
         if not raw:
             return []
         tags = []
@@ -3336,7 +4186,9 @@ class SocialSlapApp(tk.Tk):
     # -----------------------------------------------------------------------
     # CAPTION FINALISATION
     # -----------------------------------------------------------------------
-    def _finalize_caption(self, base_caption, cfg, platform, heading, topic):
+    def _finalize_caption(self, base_caption, cfg, platform, heading, topic, meta=None):
+        meta = meta or {}
+        match = bool(cfg.get("match_video_text", True))
         limit = PLATFORM_LIMITS.get(platform, {}).get("chars", 1000)
         count = max(1, min(12, int(cfg.get("hashtag_count", 5))))
         existing_tags = self._extract_hashtags(base_caption)
@@ -3363,16 +4215,34 @@ class SocialSlapApp(tk.Tk):
         auto_tags = bool(cfg.get("auto_ai_hashtags", True))
         if auto_tags and len(tags) < count:
             need = count - len(tags)
-            new_tags = self._ai_generate_hashtags(
+            meta_tags = self._tags_from_meta(meta, need * 3) if match else []
+            candidates = list(meta_tags)
+            candidates += self._ai_generate_hashtags(
                 cfg, heading, text, topic,
-                self._guess_stance(f"{heading} {topic} {text}"), need)
-            if len(new_tags) < need:
-                for t in self._default_hashtags(topic or heading):
-                    if len(tags) + len(new_tags) >= count:
-                        break
-                    if t.lower() not in [x.lower() for x in tags + new_tags]:
-                        new_tags.append(t)
-            tags.extend(new_tags[:need])
+                self._guess_stance(f"{heading} {topic} {text}"), need * 2, meta)
+            candidates += self._default_hashtags(topic or heading or meta.get("title"))
+
+            hay = self._meta_haystack(meta) if match else ""
+            seen = {t.lower() for t in tags}
+
+            for t in candidates:
+                if len(tags) >= count:
+                    break
+                core = t.lstrip("#").lower()
+                if not core or t.lower() in seen:
+                    continue
+                if match and hay and core not in hay:
+                    continue
+                seen.add(t.lower())
+                tags.append(t)
+
+            for t in candidates:
+                if len(tags) >= count:
+                    break
+                if t.lower() in seen:
+                    continue
+                seen.add(t.lower())
+                tags.append(t)
 
         hashtag_line = " ".join(tags) if tags else ""
         url_reserve = len("\n".join(url_block)) + 2 if url_block else 0
@@ -3436,21 +4306,23 @@ class SocialSlapApp(tk.Tk):
         self._set_caption("")
 
     # -----------------------------------------------------------------------
-    # RENDER / CACHE / NORMALISE (any-format support)
+    # RENDER / CACHE / NORMALISE
     # -----------------------------------------------------------------------
     def _render_signature(self, cfg, source, overlay):
-        url_flags = (f"{int(bool(cfg.get('include_video_url')))}:"
-                     f"{int(bool(cfg.get('include_news_url')))}")
         raw = "|".join([
             source, file_sig(source), str(cfg.get("video_target")),
-            str(cfg.get("video_orientation")), overlay, url_flags,
+            str(cfg.get("video_orientation")), overlay,
+            f"{int(bool(cfg.get('include_video_url')))}:"
+            f"{int(bool(cfg.get('include_news_url')))}",
+            "ov1" if overlay else "ov0",
         ])
         sig_hash = hashlib.md5(raw.encode()).hexdigest()[:12]
         return file_md5(source)[:10] + "_" + sig_hash
 
     def _cached_render(self, sig):
         path = CACHE_DIR / f"reel_{sig}.mp4"
-        if path.exists() and path.stat().st_size > 40000:
+        if (path.exists() and path.stat().st_size > 40000
+                and self._ffprobe_ok(str(path))):
             return str(path)
         return None
 
@@ -3472,6 +4344,19 @@ class SocialSlapApp(tk.Tk):
                 if line.startswith("height=") and int(line.split("=")[1]) % 2:
                     return False
             return True
+        except Exception:
+            return False
+
+    def _video_decodes(self, path, seconds=20):
+        if not path or not os.path.isfile(path):
+            return False
+        try:
+            p = subprocess.run(
+                ["ffmpeg", "-v", "error", "-xerror", "-i", path,
+                 "-t", str(seconds), "-f", "null", "-"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+            err = (p.stderr or b"").decode(errors="ignore").strip()
+            return p.returncode == 0 and not err
         except Exception:
             return False
 
@@ -3510,6 +4395,132 @@ class SocialSlapApp(tk.Tk):
         except Exception:
             pass
         return 720, 1280
+
+    def _is_uploadable(self, path, max_bytes):
+        if not path or not os.path.isfile(path):
+            return False
+        if Path(path).suffix.lower() != ".mp4":
+            return False
+        if os.path.getsize(path) > max_bytes:
+            return False
+        if not self._ffprobe_ok(path):
+            return False
+        dur, has_audio = self._probe_media(path)
+        if not has_audio:
+            return False
+        if dur < 1.0 or dur > BSKY_MAX_SECONDS + 6:
+            return False
+        return self._video_decodes(path)
+
+    def _ensure_uploadable_mp4(self, source, cfg, max_bytes, force=False, tag="bsky"):
+        if not source or not os.path.isfile(source):
+            return None
+        if not self._has_ffmpeg():
+            self._log("❌ FFmpeg missing — cannot prepare upload.")
+            return None
+
+        if not force and self._is_uploadable(source, max_bytes):
+            return source
+
+        stamp_src = file_md5(source) + str(os.path.getmtime(source)) + tag
+        if force:
+            stamp_src += str(int(time.time()))
+        stamp = hashlib.md5(stamp_src.encode()).hexdigest()[:12]
+        out = CACHE_DIR / f"up_{tag}_{stamp}.mp4"
+
+        orient = cfg.get("video_orientation", ORIENTATIONS[0])
+        W, H = (720, 1280) if "720x1280" in orient else (
+            (1080, 1080) if "1:1" in orient else (1080, 1920))
+        W -= W % 2
+        H -= H % 2
+
+        dur, has_audio = self._probe_media(source)
+        dur = max(1.0, min(dur, BSKY_MAX_SECONDS))
+
+        vf = (f"scale={W}:{H}:force_original_aspect_ratio=decrease,"
+              f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,"
+              f"setsar=1,fps=30,format=yuv420p")
+
+        self._log(f"🎬 Preparing probe-safe MP4 ({W}x{H}, {dur:.0f}s, "
+                  f"audio={'yes' if has_audio else 'injected'})…")
+        self._set_activity("🎬 Preparing upload-safe video…")
+
+        ok = False
+        for attempt, (crf, preset) in enumerate(((23, "veryfast"), (26, "ultrafast")), 1):
+            try:
+                if out.exists():
+                    out.unlink()
+            except Exception:
+                pass
+
+            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                   "-i", source]
+            if not has_audio:
+                cmd += ["-f", "lavfi", "-i",
+                        "anullsrc=channel_layout=stereo:sample_rate=44100"]
+            cmd += ["-t", f"{dur:.2f}", "-vf", vf, "-map", "0:v:0"]
+            if has_audio:
+                cmd += ["-map", "0:a:0"]
+            else:
+                cmd += ["-map", "1:a:0"]
+            cmd += ["-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
+                    "-c:v", "libx264", "-profile:v", "main", "-level", "4.0",
+                    "-preset", preset, "-crf", str(crf),
+                    "-maxrate", "4M", "-bufsize", "8M",
+                    "-pix_fmt", "yuv420p", "-r", "30",
+                    "-g", "60", "-keyint_min", "30", "-sc_threshold", "0",
+                    "-avoid_negative_ts", "make_zero",
+                    *ffmpeg_sync_args(), "-map_metadata", "-1",
+                    "-movflags", "+faststart", str(out)]
+            if not has_audio:
+                cmd.insert(cmd.index("-t"), "-shortest")
+
+            try:
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, timeout=900)
+            except Exception as exc:
+                self._log(f"   encode error (attempt {attempt}): {exc}")
+                continue
+
+            if (proc.returncode == 0 and out.exists()
+                    and out.stat().st_size > 40000
+                    and self._ffprobe_ok(str(out))
+                    and self._video_decodes(str(out))):
+                ok = True
+                break
+            err = (proc.stderr or b"").decode(errors="ignore").strip().splitlines()[-3:]
+            self._log(f"   encode attempt {attempt} failed: {' | '.join(err)}")
+
+        if not ok:
+            return None
+
+        if out.stat().st_size > max_bytes:
+            self._log(f"📉 {out.stat().st_size // (1024*1024)}MB > "
+                      f"{max_bytes // (1024*1024)}MB — recompressing…")
+            target_mb = (max_bytes / (1024 * 1024)) * 0.92
+            d, _ = self._probe_media(str(out))
+            kbps = max(400, int((target_mb * 8192) / max(5.0, d)))
+            capped = out.with_suffix(".cap.mp4")
+            cmd2 = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(out),
+                    "-c:v", "libx264", "-preset", "veryfast", "-b:v", f"{kbps}k",
+                    "-maxrate", f"{kbps}k", "-bufsize", f"{kbps * 2}k",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+                    "-avoid_negative_ts", "make_zero",
+                    *ffmpeg_sync_args(), "-movflags", "+faststart", str(capped)]
+            try:
+                p3 = subprocess.run(cmd2, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, timeout=900)
+                if (p3.returncode == 0 and capped.exists()
+                        and capped.stat().st_size <= max_bytes
+                        and self._ffprobe_ok(str(capped))
+                        and self._video_decodes(str(capped))):
+                    os.replace(capped, out)
+            except Exception:
+                pass
+
+        self._log(f"✅ Upload-safe MP4 ready "
+                  f"({os.path.getsize(out) // 1024} KB)")
+        return str(out)
 
     def _normalise_for_upload(self, source, cfg, max_bytes=None):
         if not source or not os.path.isfile(source):
@@ -3597,7 +4608,10 @@ class SocialSlapApp(tk.Tk):
     def _recreate_video_to_reel(self, cfg, source, overlay, force=False):
         if not source or not os.path.isfile(source):
             return None
-        if not HAS_PIL or not self._has_ffmpeg():
+        if not self._has_ffmpeg():
+            return None
+        overlay = (overlay or "").strip()
+        if overlay and not HAS_PIL:
             return None
 
         sig = self._render_signature(cfg, source, overlay)
@@ -3632,53 +4646,62 @@ class SocialSlapApp(tk.Tk):
             if duration > want + 1:
                 start = round(random.uniform(0, max(0.0, duration - want - 0.5)), 2)
 
-            band_h = int(H * 0.26)
-            band_h -= band_h % 2
-            if band_h < 2:
-                band_h = 2
-            y_off = H - band_h
-            y_off -= y_off % 2
-
-            png = CACHE_DIR / f"ov_{sig}.png"
-            try:
-                img = Image.new("RGBA", (W, band_h), (0, 0, 0, 170))
-                draw = ImageDraw.Draw(img)
-                try:
-                    font = ImageFont.truetype(
-                        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                        max(20, int(W * 0.038)))
-                except Exception:
-                    font = ImageFont.load_default()
-                wrap_at = max(16, int(W / max(8, W * 0.021)))
-                lines = textwrap.wrap(overlay[:600], width=wrap_at)
-                y = 18
-                for line in lines[:8]:
-                    if y + 24 > band_h:
-                        break
-                    draw.text((24, y), line, font=font, fill=(255, 215, 0, 255))
-                    y += int(W * 0.048)
-                img.save(png)
-            except Exception as exc:
-                self._log(f"Overlay build failed: {exc}")
-                return None
-
             out = CACHE_DIR / f"reel_{sig}.mp4"
-            vf = (f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,"
-                  f"crop={W}:{H},setsar=1,fps=30[bg];"
-                  f"[bg][1:v]overlay=0:{y_off},format=yuv420p[out]")
-            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                   "-ss", f"{start:.2f}", "-t", f"{want:.2f}", "-i", source,
-                   "-i", str(png), "-filter_complex", vf, "-map", "[out]"]
+            png = None
+            y_off = 0
+            if overlay:
+                band_h = int(H * 0.26)
+                band_h -= band_h % 2
+                if band_h < 2:
+                    band_h = 2
+                y_off = H - band_h
+                y_off -= y_off % 2
+                png = CACHE_DIR / f"ov_{sig}.png"
+                try:
+                    img = Image.new("RGBA", (W, band_h), (0, 0, 0, 170))
+                    draw = ImageDraw.Draw(img)
+                    try:
+                        font = ImageFont.truetype(
+                            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                            max(20, int(W * 0.038)))
+                    except Exception:
+                        font = ImageFont.load_default()
+                    wrap_at = max(16, int(W / max(8, W * 0.021)))
+                    lines = textwrap.wrap(overlay[:600], width=wrap_at)
+                    y = 18
+                    for line in lines[:8]:
+                        if y + 24 > band_h:
+                            break
+                        draw.text((24, y), line, font=font, fill=(255, 215, 0, 255))
+                        y += int(W * 0.048)
+                    img.save(png)
+                except Exception as exc:
+                    self._log(f"Overlay build failed: {exc}")
+                    return None
+
+            base_cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-ss", f"{start:.2f}", "-t", f"{want:.2f}", "-i", source]
+            if overlay:
+                vf = (f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,"
+                      f"crop={W}:{H},setsar=1,fps=30[bg];"
+                      f"[bg][1:v]overlay=0:{y_off},format=yuv420p[out]")
+                cmd = base_cmd + ["-i", str(png), "-filter_complex", vf, "-map", "[out]"]
+            else:
+                vf = (f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,"
+                      f"crop={W}:{H},setsar=1,fps=30,format=yuv420p[out]")
+                cmd = base_cmd + ["-filter_complex", vf, "-map", "[out]"]
             if has_audio:
                 cmd += ["-map", "0:a?", "-c:a", "aac", "-ar", "44100", "-ac", "2",
                         "-b:a", "128k"]
             cmd += ["-c:v", "libx264", "-profile:v", "main", "-level", "4.1",
                     "-preset", "veryfast", "-crf", "23", "-maxrate", "4M",
                     "-bufsize", "8M", "-pix_fmt", "yuv420p", "-r", "30",
+                    "-avoid_negative_ts", "make_zero",
                     *ffmpeg_sync_args(), "-map_metadata", "-1",
                     "-movflags", "+faststart", str(out)]
 
-            self._log(f"♻️ Rendering {want:.0f}s reel…")
+            label = "with overlay" if overlay else "clean"
+            self._log(f"♻️ Rendering {want:.0f}s reel ({label})…")
             self._set_activity(f"♻️ Rendering {want:.0f}s reel…")
             try:
                 proc = subprocess.run(cmd, stdout=subprocess.PIPE,
@@ -3690,7 +4713,7 @@ class SocialSlapApp(tk.Tk):
                 err = (proc.stderr or b"").decode(errors="ignore").strip().splitlines()[-3:]
                 self._log(f"❌ Render FFmpeg failed: {' | '.join(err)}")
                 return None
-            if not self._ffprobe_ok(str(out)):
+            if not self._ffprobe_ok(str(out)) or not self._video_decodes(str(out)):
                 self._log("⚠️ Render failed validation — falling back to normalise.")
                 return self._normalise_for_upload(source, cfg)
             self._log(f"✅ Reel ready ({want:.0f}s, {os.path.getsize(out)//1024} KB)")
@@ -3710,7 +4733,7 @@ class SocialSlapApp(tk.Tk):
             if not src:
                 self._log("❌ No source video for render.")
                 return
-            overlay = self.video_heading.get() or self.topic.get() or "Viral Reel"
+            overlay = self._overlay_text(src)
             out = self._recreate_video_to_reel(cfg, src, overlay,
                                                force=self.force_render.get())
             if out:
@@ -3736,7 +4759,6 @@ class SocialSlapApp(tk.Tk):
         return False
 
     def _preflight_platform(self, platform, cfg):
-        """Real API preflight. Non-blocking for quota; only real auth failures block."""
         if platform == "Bluesky":
             handle = cfg.get("bluesky_handle", "").strip().lstrip("@")
             pw = cfg.get("bluesky_app_password", "").strip()
@@ -3792,13 +4814,9 @@ class SocialSlapApp(tk.Tk):
             pass
 
     # =======================================================================
-    # BLUESKY — TWO TOKENS, CORRECT AUDIENCE PER ENDPOINT
+    # BLUESKY
     # =======================================================================
     def _bsky_get_service_token(self, sess, pds_host, aud, lxm, expire_seconds):
-        """
-        GET com.atproto.server.getServiceAuth on the user's PDS.
-        lxm is REQUIRED for expiry > 60s (method-less tokens cap at 60s).
-        """
         endpoint = f"https://{pds_host}/xrpc/com.atproto.server.getServiceAuth"
         params = {"aud": aud, "exp": int(time.time()) + expire_seconds,
                   "lxm": lxm}
@@ -3814,28 +4832,19 @@ class SocialSlapApp(tk.Tk):
         return token
 
     def _bsky_video_quota_token(self, sess, pds_host):
-        """Token for app.bsky.video.getUploadLimits (aud = video service)."""
         return self._bsky_get_service_token(
-            sess, pds_host,
-            "did:web:video.bsky.app",
-            "app.bsky.video.getUploadLimits",
-            1800)
+            sess, pds_host, "did:web:video.bsky.app",
+            "app.bsky.video.getUploadLimits", 1800)
 
     def _bsky_video_job_token(self, sess, pds_host):
-        """Token for app.bsky.video.getJobStatus (aud = video service)."""
         return self._bsky_get_service_token(
-            sess, pds_host,
-            "did:web:video.bsky.app",
-            "app.bsky.video.getJobStatus",
-            1800)
+            sess, pds_host, "did:web:video.bsky.app",
+            "app.bsky.video.getJobStatus", 1800)
 
     def _bsky_upload_token(self, sess, pds_host):
-        """Token for app.bsky.video.uploadVideo (aud = PDS DID, lxm = uploadBlob)."""
         return self._bsky_get_service_token(
-            sess, pds_host,
-            f"did:web:{pds_host}",
-            "com.atproto.repo.uploadBlob",
-            1800)
+            sess, pds_host, f"did:web:{pds_host}",
+            "com.atproto.repo.uploadBlob", 1800)
 
     def _bsky_resolve_pds_host(self, sess):
         did = sess.get("did", "")
@@ -3859,16 +4868,27 @@ class SocialSlapApp(tk.Tk):
             self._log(f"   ⚠️ PDS resolution failed: {exc}")
         return "bsky.social"
 
-    def _bluesky_upload_video(self, sess, video_path):
+    def _bluesky_upload_video(self, sess, video_path, cfg=None):
+        cfg = cfg or {}
         video_service = "https://video.bsky.app"
-        file_size = os.path.getsize(video_path)
-        if file_size > 100 * 1024 * 1024:
-            raise RuntimeError(f"Video too large for Bluesky: "
-                               f"{file_size // (1024*1024)}MB > 100MB")
+        max_bytes = 100 * 1024 * 1024
+
+        if not sess.get("did"):
+            raise RuntimeError("Bluesky session has no DID.")
+        if not sess.get("accessJwt"):
+            raise RuntimeError("Bluesky session has no access token.")
 
         pds_host = self._bsky_resolve_pds_host(sess)
 
-        # 1) Quota preflight — video-service audience (NON-BLOCKING on failure)
+        prepared = self._ensure_uploadable_mp4(video_path, cfg, max_bytes, tag="bsky")
+        if not prepared:
+            raise RuntimeError("Could not produce a valid MP4 for Bluesky upload.")
+        video_path = prepared
+        file_size = os.path.getsize(video_path)
+        if file_size > max_bytes:
+            raise RuntimeError(f"Video too large for Bluesky: "
+                               f"{file_size // (1024*1024)}MB > 100MB")
+
         try:
             quota_token = self._bsky_video_quota_token(sess, pds_host)
             r_lim = requests.get(
@@ -3894,21 +4914,39 @@ class SocialSlapApp(tk.Tk):
         except Exception as exc:
             self._log(f"   ⚠️ Quota preflight error: {exc} (non-blocking)")
 
-        # 2) Upload — PDS audience + uploadBlob (30 min)
-        self._set_activity("⬆ Uploading video to Bluesky…")
         upload_token = self._bsky_upload_token(sess, pds_host)
+        self._set_activity("⬆ Uploading video to Bluesky…")
 
-        with open(video_path, "rb") as f:
-            video_bytes = f.read()
+        r = None
+        for attempt in (1, 2):
+            with open(video_path, "rb") as fh:
+                video_bytes = fh.read()
+            r = requests.post(
+                f"{video_service}/xrpc/app.bsky.video.uploadVideo",
+                headers={
+                    "Authorization": f"Bearer {upload_token}",
+                    "Content-Type": "video/mp4",
+                    "Content-Length": str(len(video_bytes)),
+                },
+                params={"did": sess["did"], "name": Path(video_path).name},
+                data=video_bytes, timeout=300)
 
-        r = requests.post(
-            f"{video_service}/xrpc/app.bsky.video.uploadVideo",
-            headers={
-                "Authorization": f"Bearer {upload_token}",
-                "Content-Type": "video/mp4",
-            },
-            params={"did": sess["did"], "name": Path(video_path).name},
-            data=video_bytes, timeout=300)
+            if r.status_code in (200, 202):
+                break
+            if (r.status_code >= 500 and "probe" in r.text.lower() and attempt == 1):
+                self._log("   🔁 Bluesky could not probe the video — "
+                          "re-encoding from scratch and retrying…")
+                retry_path = self._ensure_uploadable_mp4(
+                    video_path, cfg, max_bytes, force=True, tag="bsky")
+                if not retry_path:
+                    self._log("   ⚠️ Re-encode failed — reporting original error.")
+                    break
+                video_path = retry_path
+                continue
+            break
+
+        if r is None:
+            raise RuntimeError("Bluesky upload produced no response.")
 
         if r.status_code == 409:
             self._log("   ℹ️ Bluesky reports video already exists — continuing.")
@@ -3939,7 +4977,6 @@ class SocialSlapApp(tk.Tk):
             raise RuntimeError(f"Bluesky uploadBlob fallback failed "
                                f"({r2.status_code}): {r2.text[:300]}")
 
-        # 3) Poll getJobStatus — video-service audience + getJobStatus lxm
         self._set_activity("⏳ Bluesky processing video…")
         try:
             status_token = self._bsky_video_job_token(sess, pds_host)
@@ -3959,7 +4996,6 @@ class SocialSlapApp(tk.Tk):
                     headers={"Authorization": f"Bearer {status_token}"},
                     params={"jobId": job_id}, timeout=20)
                 if sr.status_code == 401:
-                    # Refresh token once
                     try:
                         status_token = self._bsky_video_job_token(sess, pds_host)
                     except Exception:
@@ -4000,7 +5036,7 @@ class SocialSlapApp(tk.Tk):
 
         blob = None
         if video_path and os.path.isfile(video_path):
-            blob = self._bluesky_upload_video(sess, video_path)
+            blob = self._bluesky_upload_video(sess, video_path, cfg)
 
         post = {
             "$type": "app.bsky.feed.post",
@@ -4156,20 +5192,43 @@ class SocialSlapApp(tk.Tk):
     def _verify_post(self, platform, resp):
         return bool(resp) if resp is not None else True
 
-    # ---------- post flow with True / False / None + retry -----------------
-    def _prepare_post_content(self, cfg, video_path):
-        topic = cfg.get("topic") or (self._extract_video_cue(video_path) if video_path else "")
-        if not topic:
+    # ---------- post flow ----------
+    def _prepare_post_content(self, cfg, video_path, meta=None):
+        use_topic = bool(cfg.get("use_topic", True))
+        use_heading = bool(cfg.get("use_heading", True))
+        match = bool(cfg.get("match_video_text", True))
+        cue = self._extract_video_cue(video_path) if video_path else ""
+        if meta is None:
+            meta = self._video_meta(video_path) if match else {}
+        meta_title = meta.get("title") or ""
+
+        topic = cfg.get("topic", "").strip() if use_topic else ""
+        if use_topic and not topic:
+            topic = self._topic_from_meta(meta) or cue
+        if use_topic and not topic:
             topic = self._ai_generate_topic_sync(cfg)
-        heading = cfg.get("video_heading") or self._ai_generate_heading(cfg, topic, "")
+
+        user_heading = cfg.get("video_heading", "").strip() if use_heading else ""
+
         caption = self._get_caption()
         if not caption:
-            caption = self._ai_generate_caption(cfg, topic, heading, "")
+            caption = self._ai_generate_caption(cfg, topic, user_heading, cue, meta)
+            if meta:
+                local = self._caption_from_meta(meta, cue, user_heading)
+                if local and not self._matches_video(caption, meta, need=2):
+                    caption = local
+
+        if use_heading:
+            heading = user_heading or self._heading_from_caption(caption, meta, cue, cfg)
+            heading = clip_text(heading, 90)
+            caption = self._ensure_caption_matches_heading(caption, heading)
+        else:
+            heading = ""
         return caption, heading, topic
 
     def _prepare_upload_video(self, platform, cfg, src):
         max_bytes = PLATFORM_LIMITS.get(platform, {}).get("bytes", 100 * 1024 * 1024)
-        overlay = self.video_heading.get() or self.topic.get() or "Viral Reel"
+        overlay = self._overlay_text(src)
         rendered = self._recreate_video_to_reel(cfg, src, overlay, force=False)
         if rendered and os.path.isfile(rendered):
             if os.path.getsize(rendered) <= max_bytes:
@@ -4190,26 +5249,34 @@ class SocialSlapApp(tk.Tk):
             return None
 
         try:
-            rendered = self._prepare_upload_video(platform, cfg, src)
+            match = bool(cfg.get("match_video_text", True))
+            vid = self.current_video_id or youtube_id_from_path(src) \
+                or extract_youtube_id(self.video_url.get())
+            meta = self._video_meta(src, vid=vid) if match else {}
+
+            eff = dict(cfg)
+            eff["video_source_url"] = self._resolve_video_url(src)
+
+            rendered = self._prepare_upload_video(platform, eff, src)
             if not rendered:
                 self._log("❌ Unable to prepare video for upload "
                           "(any format). Check that FFmpeg is installed.")
                 return False
 
-            caption_base, heading, topic = self._prepare_post_content(cfg, rendered)
-            caption_final = self._finalize_caption(caption_base, cfg, platform,
-                                                   heading, topic)
+            caption_base, heading, topic = self._prepare_post_content(eff, rendered, meta)
+            caption_final = self._finalize_caption(caption_base, eff, platform,
+                                                   heading, topic, meta)
 
             self._set_activity(f"🚀 Posting to {platform}…")
-            resp = self._post_to_platform(platform, caption_final, rendered, cfg)
+            resp = self._post_to_platform(platform, caption_final, rendered, eff)
             if self.verify_posts.get():
                 self._verify_post(platform, resp)
 
             self._record_success(platform)
-            self._mark_path_used(src, extract_youtube_id(self.video_url.get()))
+            self._mark_path_used(src, extract_youtube_id(eff["video_source_url"]))
             self._log(self._t("msg_posted", plat=platform))
             self._set_activity(f"✅ Posted to {platform}")
-            play_ding()
+            self._post_ding()
             return True
         except Exception as exc:
             self._log(self._t("msg_failed", plat=platform, err=exc))
@@ -4511,7 +5578,6 @@ class SocialSlapApp(tk.Tk):
                     self._log("✅ Bluesky login OK")
                     pds_host = self._bsky_resolve_pds_host(sess)
                     try:
-                        # Video-service audience token for getUploadLimits
                         tok = self._bsky_video_quota_token(sess, pds_host)
                         self._log("   🔑 Video quota token OK "
                                   "(aud=did:web:video.bsky.app, lxm=getUploadLimits)")
@@ -4575,7 +5641,7 @@ class SocialSlapApp(tk.Tk):
                 resp = self._post_to_platform(plat, text, None, cfg)
                 self._log(f"✅ REAL test post to {plat} succeeded.")
                 self._set_activity(f"✅ Test post OK ({plat})")
-                play_ding()
+                self._post_ding()
             except Exception as exc:
                 self._log(f"❌ REAL test post to {plat} failed: {exc}")
                 self._set_activity(f"❌ Test post failed: {exc}")

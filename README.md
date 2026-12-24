@@ -1,6 +1,10 @@
 # SocialSlapDesktop
 # SocialSlapDesktop
 
+curl -fsSL https://ollama.com/install.sh | sh
+
+ollama serve
+
 to download type--- git clone https://github.com/leamentmiles-maker/SocialSlapDesktop.git
 
 commands to start the application

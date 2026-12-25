@@ -1,6 +1,16 @@
 # SocialSlapDesktop
 # SocialSlapDesktop
 
+sudo rm -f /usr/local/bin/yt-dlp
+
+pip install -U --break-system-packages "yt-dlp[default]"
+
+hash -r && yt-dlp --version
+
+sudo apt update && sudo apt install ffmpeg -y
+
+ffmpeg -version
+
 curl -fsSL https://ollama.com/install.sh | sh
 
 ollama serve

@@ -18,6 +18,8 @@ ffmpeg -version
 
 curl -fsSL https://ollama.com/install.sh | sh
 
+ollama run llama3.2
+
 ollama serve
 
 to download type--- git clone https://github.com/leamentmiles-maker/SocialSlapDesktop.git

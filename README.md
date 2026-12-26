@@ -9,18 +9,20 @@ sudo apt install -y python3-tk
 
 python -c "import tkinter; print('tk', tkinter.TkVersion)"
 
-sudo rm -f /usr/local/bin/yt-dlp
+apt update && apt install -y python3-pip
 
-pip install -U --break-system-packages "yt-dlp[default]"
+pip install --break-system-packages -U yt-dlp
 
-hash -r && yt-dlp --version
+which yt-dlp
+
+yt-dlp --version
 
 if their is an error on yt-dip then:
+
 sudo apt remove -y yt-dlp
 
-sudo curl -L https://github.com -o /usr/local/bin/yt-dlp
-
-sudo chmod a+rx /usr/local/bin/yt-dlp
+apt update && apt install -y python3-pip
+pip install --break-system-packages -U yt-dlp
 
 
 sudo apt install -y ffmpeg nodejs

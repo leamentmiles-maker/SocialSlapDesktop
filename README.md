@@ -1,6 +1,11 @@
 # SocialSlapDesktop
 # SocialSlapDesktop
 
+sudo apt update
+sudo apt install -y python3-tk
+
+python -c "import tkinter; print('tk', tkinter.TkVersion)"
+
 sudo rm -f /usr/local/bin/yt-dlp
 
 pip install -U --break-system-packages "yt-dlp[default]"

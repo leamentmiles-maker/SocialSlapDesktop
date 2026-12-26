@@ -21,7 +21,7 @@ sudo curl -L https://github.com -o /usr/local/bin/yt-dlp
 sudo chmod a+rx /usr/local/bin/yt-dlp
 
 
-sudo apt update && sudo apt install ffmpeg -y
+sudo apt install -y ffmpeg nodejs
 
 ffmpeg -version
 

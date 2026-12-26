@@ -22,6 +22,7 @@ if their is an error on yt-dip then:
 sudo apt remove -y yt-dlp
 
 apt update && apt install -y python3-pip
+
 pip install --break-system-packages -U yt-dlp
 
 

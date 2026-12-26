@@ -17,7 +17,9 @@ hash -r && yt-dlp --version
 
 if their is an error on yt-dip then:
 sudo apt remove -y yt-dlp
+
 sudo curl -L https://github.com -o /usr/local/bin/yt-dlp
+
 sudo chmod a+rx /usr/local/bin/yt-dlp
 
 

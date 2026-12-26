@@ -25,6 +25,13 @@ apt update && apt install -y python3-pip
 
 pip install --break-system-packages -U yt-dlp
 
+if yt-dip isnt picking up put this in your terminal:
+
+mkdir -p ~/.config/yt-dlp
+
+echo "--cookies-from-browser firefox" > ~/.config/yt-dlp/config
+
+echo "--sleep-requests 2" >> ~/.config/yt-dlp/config
 
 sudo apt install -y ffmpeg nodejs
 

@@ -52,6 +52,17 @@ for f in glob.glob("*.py"):
         print("Patched:", f)
 '
 
+pkill -f SocialSlap.py 2>/dev/null
+python3 -c '
+p = "SocialSlap.py"
+s = open(p).read()
+s = s.replace("\"-map_metadata\", \"-1\", ", "")
+s = s.replace("\"-avoid_negative_ts\", \"make_zero\",", "")
+s = s.replace("\"-profile:v\", \"main\", \"-level\", \"4.1\",", "")
+open(p, "w").write(s)
+print("Patched SocialSlap.py successfully!")
+'
+
 
 curl -fsSL https://ollama.com/install.sh | sh
 

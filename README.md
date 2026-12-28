@@ -63,6 +63,12 @@ open(p, "w").write(s)
 print("Patched SocialSlap.py successfully!")
 '
 
+cd ~/Desktop/SocialSlapDesktop-main
+pkill -f SocialSlap.py 2>/dev/null
+cp socialslap_backup.py SocialSlap.py
+rm -f ./cache/src_* ./cache/norm_* ./cache/meta_* /tmp/ffmpeg_debug.log
+
+
 
 curl -fsSL https://ollama.com/install.sh | sh
 

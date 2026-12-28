@@ -1,6 +1,8 @@
 # SocialSlapDesktop
 # SocialSlapDesktop
 
+if program stops working just download fresh version from repository make sure you have dependencies installed though
+
 sudo apt update && sudo apt install -y python3-pil
 
 python3 -m pip install requests --break-system-packages

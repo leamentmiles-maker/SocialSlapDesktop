@@ -37,7 +37,7 @@ sudo apt install -y ffmpeg nodejs
 
 ffmpeg -version
 
-if ffmpeg doesnt work but says its installed go into your terminal in the folder the program is located then paste in the code and press enter below
+if ffmpeg doesnt work but says its installed go into your terminal in the folder the program is located then paste in the code and press enter below you can also patch it with AI if you screenshot the issues itll walk you through the process.
 
 cp *.py socialslap_backup.py
 python3 -c '

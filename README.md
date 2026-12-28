@@ -72,7 +72,7 @@ cd ~/Desktop/SocialSlapDesktop-main
 pkill -f SocialSlap.py 2>/dev/null
 cp socialslap_backup.py SocialSlap.py
 rm -f ./cache/src_* ./cache/norm_* ./cache/meta_* /tmp/ffmpeg_debug.log
-
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 pip install -U yt-dlp --break-system-packages 2>/dev/null || yt-dlp -U
 

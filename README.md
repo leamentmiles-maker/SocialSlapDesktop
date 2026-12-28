@@ -37,6 +37,22 @@ sudo apt install -y ffmpeg nodejs
 
 ffmpeg -version
 
+if ffmpeg doesnt work but says its installed go into your terminal in the folder the program is located then paste in the code and press enter below
+
+cp *.py socialslap_backup.py
+python3 -c '
+import glob
+for f in glob.glob("*.py"):
+    if f == "socialslap_backup.py": continue
+    s = open(f).read()
+    old = "_FFMPEG_SYNC_ARGS = [\"-fps_mode\", \"cfr\"] if major >= 5 else [\"-vsync\", \"cfr\"]"
+    new = "_FFMPEG_SYNC_ARGS = []"
+    if old in s:
+        open(f, "w").write(s.replace(old, new))
+        print("Patched:", f)
+'
+
+
 curl -fsSL https://ollama.com/install.sh | sh
 
 ollama run llama3.2

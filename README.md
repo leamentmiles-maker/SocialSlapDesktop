@@ -3,6 +3,7 @@
 
 sudo apt update && sudo apt install -y python3-pil
 
+python3 -m pip install requests --break-system-packages
 
 sudo apt update
 sudo apt install -y python3-tk
